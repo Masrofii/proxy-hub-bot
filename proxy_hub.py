@@ -363,7 +363,29 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "maximilianfeix/free-proxy-list/main/http.txt",
             "vakhov/fresh-proxy-list/master/http.txt",
             "B4RC0DE-TM/proxy-list/main/HTTP.txt",
+            "TheSpeedX/SOCKS-List/master/http.txt",
+            "ErcinDedeoglu/proxies/main/proxies/http.txt",
+            "ErcinDedeoglu/proxies/main/proxies/https.txt",
+            "proxy4parsing/proxy-list/main/http.txt",
+            "Vann-Dev/proxy-list/main/proxies/http.txt",
+            "Vann-Dev/proxy-list/main/proxies/https.txt",
+            "r00tee/Proxy-List/main/Https.txt",
+            "dpangestuw/Free-Proxy/main/http_proxies.txt",
+            "jetkai/proxy-list/main/online-proxies/txt/proxies-https.txt",
+            "sunny9577/proxy-scraper/master/generated/http_proxies.txt",
+            "zloi-user/hideip.me/main/http.txt",
+            "zloi-user/hideip.me/main/https.txt",
+            "iplocate/free-proxy-list/main/protocols/http.txt",
+            "mmpx12/proxy-list/master/https.txt",
+            "ShiftyTR/Proxy-List/master/https.txt",
+            "claude89757/free_https_proxies/main/https_proxies.txt",
         )]
+        + ["https://api.proxyscrape.com/?request=displayproxies&proxytype=http&timeout=10000",
+           "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=5000"
+           "&country=all&ssl=yes&anonymity=elite",
+           "https://www.proxy-list.download/api/v1/get?type=https",
+           "https://www.proxy-list.download/api/v1/get?type=http&anon=elite",
+           "https://api.openproxylist.xyz/http.txt"]
         + ["https://free-proxy-list.net/", "https://www.sslproxies.org/",
            "https://www.us-proxy.org/", "https://spys.me/proxy.txt"]
     )
@@ -385,7 +407,18 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "ALIILAPRO/Proxy/main/socks4.txt",
             "vakhov/fresh-proxy-list/master/socks4.txt",
             "B4RC0DE-TM/proxy-list/main/SOCKS4.txt",
+            "MuRongPIG/Proxy-Master/main/socks4.txt",
+            "ErcinDedeoglu/proxies/main/proxies/socks4.txt",
+            "Vann-Dev/proxy-list/main/proxies/socks4.txt",
+            "r00tee/Proxy-List/main/Socks4.txt",
+            "dpangestuw/Free-Proxy/main/socks4_proxies.txt",
+            "TheSpeedX/SOCKS-List/master/socks4.txt",
+            "zloi-user/hideip.me/main/socks4.txt",
+            "iplocate/free-proxy-list/main/protocols/socks4.txt",
+            "Zaeem20/FREE_PROXIES_LIST/master/socks4.txt",
         )]
+        + ["https://api.proxyscrape.com/?request=displayproxies&proxytype=socks4&timeout=10000",
+           "https://api.openproxylist.xyz/socks4.txt"]
     )
     socks5 = (
         proxyscrape("socks5") + geonode("socks5", 2) + pld("socks5") + proxyscrape_v4("socks5")
@@ -406,7 +439,19 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "maximilianfeix/free-proxy-list/main/socks5.txt",
             "vakhov/fresh-proxy-list/master/socks5.txt",
             "B4RC0DE-TM/proxy-list/main/SOCKS5.txt",
+            "MuRongPIG/Proxy-Master/main/socks5.txt",
+            "ErcinDedeoglu/proxies/main/proxies/socks5.txt",
+            "Vann-Dev/proxy-list/main/proxies/socks5.txt",
+            "r00tee/Proxy-List/main/Socks5.txt",
+            "dpangestuw/Free-Proxy/main/socks5_proxies.txt",
+            "TheSpeedX/SOCKS-List/master/socks5.txt",
+            "iplocate/free-proxy-list/main/protocols/socks5.txt",
+            "rdavydov/proxy-list/main/proxies/socks5.txt",
+            "zloi-user/hideip.me/main/socks5.txt",
+            "Zaeem20/FREE_PROXIES_LIST/master/socks5.txt",
         )]
+        + ["https://api.proxyscrape.com/?request=displayproxies&proxytype=socks5&timeout=10000",
+           "https://api.openproxylist.xyz/socks5.txt"]
     )
     return {"http": http, "socks4": socks4, "socks5": socks5}
 

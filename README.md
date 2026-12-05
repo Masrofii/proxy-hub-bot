@@ -1,7 +1,7 @@
 # Proxy Hub Bot
 
 Telegram bot + proxy scraper / verifier in a single Python file. It fetches
-proxies from 70+ public sources, TCP-prechecks them, verifies them through real
+proxies from 110+ public sources, TCP-prechecks them, verifies them through real
 requests, geolocates the exits, and posts the live results to Telegram. Each
 protocol message lists the **5 fastest** proxies; the attached `.txt` has the
 full sorted list.
