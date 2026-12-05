@@ -15,7 +15,7 @@ attached `.txt` has the full sorted list.
 | Command | Description |
 | --- | --- |
 | `/start` / `/help` | Show help |
-| `/scrape` | Scrape and send results now |
+| `/scrape [300]` | Scrape and send results now; optional candidate cap per protocol |
 | `/status` | Show settings and last run |
 | `/host` | Server specs (CPU / RAM / disk) + live usage of them |
 | `/setinterval 30` | Auto-scrape every N minutes (min 10) |
@@ -23,7 +23,7 @@ attached `.txt` has the full sorted list.
 | `/types http,socks4,socks5` | Protocols to scrape |
 | `/country all` or `/country US,TR,DE` | Country filter |
 | `/elite on\|off` | Elite (non-leaking) proxies only |
-| `/workers auto\|60` · `/limit 3000` | Concurrency (auto tunes to the instance) / candidate cap |
+| `/workers auto\|60` · `/limit 3000` | Concurrency (auto tunes to the instance) / candidate cap per protocol |
 | `/check` | Send a `.txt` file with caption `/check` to re-test a list |
 
 ## Altare deployment (current)
@@ -34,7 +34,7 @@ template's `.local` packages importable, writes `bot.log` + `heartbeat.txt`, and
 then runs `proxy_hub.py --bot`.
 
 Upload `proxy_hub.py`, `requirements.txt`, and `app.py` through **Files**, set the
-startup command to export `BOT_TOKEN`, `ADMIN_IDS`, `MAX_WORKERS=460`,
+startup command to export `BOT_TOKEN`, `ADMIN_IDS`, `MAX_WORKERS=480`,
 `FAST_MODE=1`, and `TOP_SHOW=5`, then start the server. All three protocols are
 fetched and verified together in one shared worker pool, so the thread budget is
 used for the whole run instead of one protocol at a time. `/host` reports the
@@ -51,11 +51,11 @@ Environment variables:
 | Key | Value |
 | --- | --- |
 | `BOT_TOKEN` | Telegram bot token from @BotFather |
-| `ADMIN_IDS` | Comma-separated Telegram user IDs allowed to use the bot in private |
+| `ADMIN_IDS` | Comma-separated Telegram user IDs allowed to use the bot in private; `admins.txt` in `DATA_DIR` can list one per line |
 | `DATA_DIR` | `/data` (ephemeral on Render) |
 | `DEFAULT_WORKERS` | `auto` (tunes to container CPU / RAM / thread limit) |
 | `DEFAULT_MAX_CHECK` | `3000` |
-| `MAX_WORKERS` | Hard ceiling for `/workers` (default `460`) |
+| `MAX_WORKERS` | Hard ceiling for `/workers` (default `480`) |
 | `FAST_MODE` | `1` skips the second HTTPS check (about 2× faster) |
 | `TOP_SHOW` | Fastest proxies listed in the chat message (default `5`) |
 | `HOST_DISK_MB` | Plan disk in MB, used by `/host` (e.g. `3072`) |

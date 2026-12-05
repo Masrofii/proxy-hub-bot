@@ -15,7 +15,7 @@ for sp in sorted(BASE.glob(".local/lib/python*/site-packages")):
     if str(sp) not in sys.path:
         sys.path.insert(0, str(sp))
 
-os.environ.setdefault("MAX_WORKERS", "400")
+os.environ["MAX_WORKERS"] = "480"   # pids.max 512, keep ~28 spare threads
 os.environ.setdefault("FAST_MODE", "1")
 os.environ.setdefault("TOP_SHOW", "5")
 

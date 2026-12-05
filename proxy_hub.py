@@ -99,10 +99,24 @@ for _d in (DATA_DIR, OUT_DIR, CIDR_DIR):
 
 TOKEN = os.getenv("BOT_TOKEN", "")
 ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
-ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+ADMIN_FILE = DATA_DIR / "admins.txt"
 
-MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "460")))
-MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "30000")))
+
+def _load_admin_ids() -> Set[str]:
+    """ADMIN_IDS from env plus one-per-line ids in admins.txt (not in the repo)."""
+    ids = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+    try:
+        ids.update(line.strip() for line in ADMIN_FILE.read_text(encoding="utf-8").splitlines()
+                   if line.strip())
+    except OSError:
+        pass
+    return ids
+
+
+ADMIN_IDS = _load_admin_ids()
+
+MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "480")))
+MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "10000")))
 TOP_SHOW = max(1, int(os.getenv("TOP_SHOW", "5")))  # fastest N shown in chat; full list in file
 _dw = os.getenv("DEFAULT_WORKERS", "0").strip().lower()
 DEFAULT_WORKERS = 0 if _dw in ("auto", "0") else max(30, int(_dw))
@@ -680,7 +694,7 @@ def real_ip() -> str:
         return _real_ip_cache
 
 
-def tcp_alive(proxy: str, timeout: float = 3.5) -> bool:
+def tcp_alive(proxy: str, timeout: float = 2.0) -> bool:
     host, port = proxy.rsplit("@", 1)[-1].rsplit(":", 1)
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -712,7 +726,7 @@ def compute_score(r: ProxyResult) -> float:
 
 def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyResult]:
     if FAST_MODE:
-        timeout = min(timeout, 6.0)
+        timeout = min(timeout, 4.0)
     proxies = proxy_dict(ptype, proxy)
     res = ProxyResult(proxy=proxy, protocol=ptype)
     headers_seen: Dict[str, str] = {}
@@ -722,7 +736,7 @@ def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyRe
     # Bound the total time spent per candidate. Dead-but-open proxies used to
     # burn up to 4 × 6 s across the echo endpoints; this caps the tail while
     # still trying all endpoints when they answer quickly.
-    deadline = time.monotonic() + (10.0 if FAST_MODE else 60.0)
+    deadline = time.monotonic() + (5.0 if FAST_MODE else 60.0)
     for url in ECHO_ENDPOINTS:
         left = deadline - time.monotonic()
         if left <= 0.5:
@@ -873,7 +887,7 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
     # time and their scheme/JSON protocol tags are shared by all three buckets.
     unique_urls = list(dict.fromkeys(u for t in active for u in sources.get(t, [])))
     typed_by_url: Dict[str, Dict[str, Set[str]]] = {}
-    with ThreadPoolExecutor(max_workers=min(96, max(16, len(unique_urls)))) as ex:
+    with ThreadPoolExecutor(max_workers=min(128, max(16, len(unique_urls)))) as ex:
         futs = {ex.submit(fetch_typed, session, u): u for u in unique_urls}
         for fut in as_completed(futs):
             url = futs[fut]
@@ -1153,10 +1167,11 @@ def auto_workers() -> int:
     by_mem = int(mem_mb / 6.0)
     by_cpu = int(cpu * 800)
     n = min(by_mem, by_cpu)
-    # Never exceed the container's task limit (threads + processes).
+    # Never exceed the container's task limit (threads + processes); keep 32
+    # pids free for Telegram, logging, and transient Python threads.
     pids = pids_limit()
     if pids:
-        n = min(n, max(30, pids - 48))
+        n = min(n, max(30, pids - 32))
     return max(30, min(n, MAX_WORKERS))
 
 
@@ -1224,7 +1239,7 @@ def pids_limit() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
-def thread_budget(reserve: int = 40) -> int:
+def thread_budget(reserve: int = 24) -> int:
     """How many extra threads a pool can create without hitting pids.max."""
     limit = pids_limit()
     if not limit:
@@ -1333,7 +1348,7 @@ async def send_results(bot, chat_id: int, results: Dict[str, List[ProxyResult]],
                                     caption=f"{ptype.upper()} — sorted by ping ({len(lst)})")
 
 
-async def scrape_and_send(app, chat_id: int):
+async def scrape_and_send(app, chat_id: int, max_check: Optional[int] = None):
     global _global_sem
     if _global_sem is None:
         _global_sem = asyncio.Semaphore(1)
@@ -1343,18 +1358,20 @@ async def scrape_and_send(app, chat_id: int):
         return
     _running.add(key)
     cfg = get_cfg(chat_id)
+    limit = cfg["max_check"] if max_check is None else max_check
     try:
         queued = _global_sem.locked()
         await app.bot.send_message(
             chat_id,
             f"🚀 {'Queued — another job is running. ' if queued else ''}Scraping <b>{', '.join(cfg['types'])}</b>\n"
-            f"Country: <code>{cfg['country']}</code> | Elite: <code>{cfg['elite_only']}</code>\n"
-            "Usually takes 2–6 minutes.", parse_mode="HTML")
+            f"Country: <code>{cfg['country']}</code> | Elite: <code>{cfg['elite_only']}</code> | "
+            f"Limit: <code>{limit}</code>/protocol\n"
+            "Usually 1–3 minutes.", parse_mode="HTML")
         async with _global_sem:
             loop = asyncio.get_running_loop()
             results = await loop.run_in_executor(None, lambda: run_scrape(
                 cfg["types"], parse_countries(cfg["country"]), cfg["elite_only"],
-                cfg["workers"], cfg["max_check"]))
+                cfg["workers"], limit))
         cfg["last_results"] = {t: len(v) for t, v in results.items()}
         cfg["last_run"] = datetime.now(timezone.utc).isoformat()
         save_settings()
@@ -1368,14 +1385,14 @@ async def scrape_and_send(app, chat_id: int):
 
 HELP = (
     "🔥 <b>Proxy Hub</b>\n\n"
-    "/scrape — scrape &amp; send now\n"
+    "/scrape [300] — scrape &amp; send now (optional cap per protocol)\n"
     "/status — settings + last results\n"
     "/setinterval 60 — auto every N minutes (min 10)\n"
     "/stop — disable auto\n"
     "/types http,socks4,socks5\n"
     "/country all  or  US,TR,DE\n"
     "/elite on|off\n"
-    "/workers auto|60  ·  /limit 3000\n"
+    "/workers auto|60  ·  /limit 3000 (per protocol)\n"
     "/check — send a .txt file with caption /check to re-test a list\n"
     "/host — server specs + live CPU/RAM/disk usage\n\n"
     "Admins only for changes in groups."
@@ -1453,9 +1470,16 @@ async def cmd_scrape(update, context):
     if wait > 0:
         await reply(update, f"⏱ Please wait {int(wait)}s before another manual scrape.")
         return
+    override = None
+    if context.args:
+        try:
+            override = max(30, min(int(context.args[0]), MAX_CHECK_CAP))
+        except ValueError:
+            await reply(update, "Usage: /scrape [candidates per protocol, e.g. 300]")
+            return
     _last_manual[str(cid)] = time.time()
     # run in background so the bot stays responsive
-    context.application.create_task(scrape_and_send(context.application, cid))
+    context.application.create_task(scrape_and_send(context.application, cid, override))
 
 
 def schedule_chat(app, chat_id: int, mins: int, first: int = 20):
@@ -1552,7 +1576,8 @@ async def _num_cmd(update, context, key: str, lo: int, hi: int):
         await reply(update, f"Usage: /{'workers' if key == 'workers' else 'limit'} <{lo}-{hi}>")
         return
     set_cfg(update.effective_chat.id, **{key: v})
-    await reply(update, f"✅ {key} → {v}")
+    label = "max_check (per protocol)" if key == "max_check" else key
+    await reply(update, f"✅ {label} → {v}")
 
 
 async def cmd_workers(update, context):
@@ -1567,7 +1592,7 @@ async def cmd_workers(update, context):
 
 
 async def cmd_limit(update, context):
-    await _num_cmd(update, context, "max_check", 500, MAX_CHECK_CAP)
+    await _num_cmd(update, context, "max_check", 30, MAX_CHECK_CAP)
 
 
 async def cmd_check(update, context):
