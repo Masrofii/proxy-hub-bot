@@ -101,9 +101,12 @@ ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip
 
 MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "400")))
 MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "30000")))
+TOP_SHOW = max(1, int(os.getenv("TOP_SHOW", "5")))  # fastest N shown in chat; full list in file
 _dw = os.getenv("DEFAULT_WORKERS", "60").strip().lower()
 DEFAULT_WORKERS = 0 if _dw in ("auto", "0") else max(30, int(_dw))
 FAST_MODE = os.getenv("FAST_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+AUTO_CHAT_ID = os.getenv("AUTO_CHAT_ID", "").strip()
+AUTO_INTERVAL_MIN = int(os.getenv("AUTO_INTERVAL_MIN", "0") or 0)
 
 DEFAULTS = {
     "types": ["http", "socks5"],
@@ -327,8 +330,12 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
                            + (f"&country={c}" if c else ""))
         return out
 
+    def proxyscrape_v4(proto):
+        return ["https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies"
+                f"&protocol={proto}&proxy_format=ipport&format=text"]
+
     http = (
-        proxyscrape("http") + geonode("http", 3) + pld("http")
+        proxyscrape("http") + geonode("http", 3) + pld("http") + proxyscrape_v4("http")
         + [gh + p for p in (
             "monosans/proxy-list/main/proxies/http.txt",
             "TheSpeedX/PROXY-List/master/http.txt",
@@ -350,12 +357,14 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "MuRongPIG/Proxy-Master/main/http.txt",
             "Anonym0usWork1221/Free-Proxies/main/proxy_files/http_proxies.txt",
             "maximilianfeix/free-proxy-list/main/http.txt",
+            "vakhov/fresh-proxy-list/master/http.txt",
+            "B4RC0DE-TM/proxy-list/main/HTTP.txt",
         )]
         + ["https://free-proxy-list.net/", "https://www.sslproxies.org/",
            "https://www.us-proxy.org/", "https://spys.me/proxy.txt"]
     )
     socks4 = (
-        proxyscrape("socks4") + geonode("socks4", 2) + pld("socks4")
+        proxyscrape("socks4") + geonode("socks4", 2) + pld("socks4") + proxyscrape_v4("socks4")
         + [gh + p for p in (
             "monosans/proxy-list/main/proxies/socks4.txt",
             "TheSpeedX/PROXY-List/master/socks4.txt",
@@ -368,10 +377,14 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "officialputuid/KangProxy/KangProxy/socks4/socks4.txt",
             "Anonym0usWork1221/Free-Proxies/main/proxy_files/socks4_proxies.txt",
             "maximilianfeix/free-proxy-list/main/socks4.txt",
+            "ShiftyTR/Proxy-List/master/socks4.txt",
+            "ALIILAPRO/Proxy/main/socks4.txt",
+            "vakhov/fresh-proxy-list/master/socks4.txt",
+            "B4RC0DE-TM/proxy-list/main/SOCKS4.txt",
         )]
     )
     socks5 = (
-        proxyscrape("socks5") + geonode("socks5", 2) + pld("socks5")
+        proxyscrape("socks5") + geonode("socks5", 2) + pld("socks5") + proxyscrape_v4("socks5")
         + [gh + p for p in (
             "monosans/proxy-list/main/proxies/socks5.txt",
             "TheSpeedX/PROXY-List/master/socks5.txt",
@@ -387,6 +400,8 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt",
             "Anonym0usWork1221/Free-Proxies/main/proxy_files/socks5_proxies.txt",
             "maximilianfeix/free-proxy-list/main/socks5.txt",
+            "vakhov/fresh-proxy-list/master/socks5.txt",
+            "B4RC0DE-TM/proxy-list/main/SOCKS5.txt",
         )]
     )
     return {"http": http, "socks4": socks4, "socks5": socks5}
@@ -666,7 +681,7 @@ def flag(cc: str) -> str:
     return "🌐"
 
 
-def format_type_message(ptype: str, proxies: List[ProxyResult], max_show: int = 35,
+def format_type_message(ptype: str, proxies: List[ProxyResult], max_show: int = TOP_SHOW,
                         label: str = "") -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     n = len(proxies)
@@ -756,7 +771,7 @@ def post_results_http(chat_id: str, results: Dict[str, List[ProxyResult]], cfg: 
                             "text": f"✅ Finished — <b>{total}</b> live proxies"})
     for ptype, lst in results.items():
         tg_http("sendMessage", {"chat_id": chat_id, "parse_mode": "HTML",
-                                "text": format_type_message(ptype, lst, cfg["max_show"], label)})
+                                "text": format_type_message(ptype, lst, TOP_SHOW, label)})
         if lst:
             tg_http("sendDocument", {"chat_id": chat_id, "caption": f"{ptype.upper()} — sorted by ping ({len(lst)})"},
                     {"document": (f"{ptype}_sorted_by_ping.txt", build_txt(ptype, lst))})
@@ -896,7 +911,7 @@ async def send_results(bot, chat_id: int, results: Dict[str, List[ProxyResult]],
     total = sum(len(v) for v in results.values())
     await bot.send_message(chat_id, f"✅ Finished — <b>{total}</b> live proxies", parse_mode="HTML")
     for ptype, lst in results.items():
-        await bot.send_message(chat_id, format_type_message(ptype, lst, cfg["max_show"], label),
+        await bot.send_message(chat_id, format_type_message(ptype, lst, TOP_SHOW, label),
                                parse_mode="HTML")
         if lst:
             await bot.send_document(chat_id, document=io.BytesIO(build_txt(ptype, lst)),
@@ -1146,6 +1161,16 @@ async def post_init(app):
                 logger.info("restored auto job chat %s every %d min", chat_id, mins)
             except ValueError:
                 pass
+    # Optional bootstrap so the schedule survives restarts on hosts with an
+    # ephemeral disk (Render Free). Unset by default.
+    if AUTO_CHAT_ID and AUTO_INTERVAL_MIN >= 10:
+        try:
+            cid = int(AUTO_CHAT_ID)
+            set_cfg(cid, interval_min=AUTO_INTERVAL_MIN)
+            schedule_chat(app, cid, AUTO_INTERVAL_MIN, first=60)
+            logger.info("env auto job chat %s every %d min", cid, AUTO_INTERVAL_MIN)
+        except ValueError:
+            logger.warning("AUTO_CHAT_ID is not a valid chat id: %r", AUTO_CHAT_ID)
 
 
 def start_health_server() -> None:

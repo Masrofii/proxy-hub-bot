@@ -1,8 +1,10 @@
 # Proxy Hub Bot
 
 Telegram bot + proxy scraper / verifier in a single Python file. It fetches
-proxies from 50+ public sources, TCP-prechecks them, verifies them through real
-requests, geolocates the exits, and posts the live results to Telegram.
+proxies from 70+ public sources, TCP-prechecks them, verifies them through real
+requests, geolocates the exits, and posts the live results to Telegram. Each
+protocol message lists the **5 fastest** proxies; the attached `.txt` has the
+full sorted list.
 
 ## Bot commands
 
@@ -36,6 +38,8 @@ Environment variables:
 | `DEFAULT_MAX_CHECK` | `3000` |
 | `MAX_WORKERS` | Hard ceiling for `/workers` (default `400`) |
 | `FAST_MODE` | `1` skips the second HTTPS check (about 2× faster) |
+| `TOP_SHOW` | Fastest proxies listed in the chat message (default `5`) |
+| `AUTO_CHAT_ID` · `AUTO_INTERVAL_MIN` | Optional: re-create an auto schedule on every boot (survives free-tier restarts) |
 | `START_DELAY` | Seconds to wait before polling so rolling deploys don't collide |
 
 ## Local run
