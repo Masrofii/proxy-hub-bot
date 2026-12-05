@@ -849,6 +849,12 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
                refresh_cidrs: bool = False) -> Dict[str, List[ProxyResult]]:
     countries = parse_countries(countries)
     session = requests.Session()
+    # The source fetch phase runs up to 96 threads against a handful of hosts
+    # (mostly raw.githubusercontent.com); the default pool of 10 would discard
+    # healthy connections and flood bot.log with warnings.
+    adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=96, max_retries=0)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
     session.headers.update({"User-Agent": UA})
     sources = build_sources(countries)
     gate = build_gate(countries, force=refresh_cidrs)
