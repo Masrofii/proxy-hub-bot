@@ -719,10 +719,17 @@ def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyRe
     have_headers = False
     origin = ""
 
+    # Bound the total time spent per candidate. Dead-but-open proxies used to
+    # burn up to 4 × 6 s across the echo endpoints; this caps the tail while
+    # still trying all endpoints when they answer quickly.
+    deadline = time.monotonic() + (10.0 if FAST_MODE else 60.0)
     for url in ECHO_ENDPOINTS:
+        left = deadline - time.monotonic()
+        if left <= 0.5:
+            break
         t0 = time.perf_counter()
         try:
-            r = requests.get(url, proxies=proxies, timeout=timeout,
+            r = requests.get(url, proxies=proxies, timeout=min(timeout, left),
                              headers={"User-Agent": UA}, allow_redirects=False)
             if r.status_code != 200:
                 continue
