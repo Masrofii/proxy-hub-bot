@@ -13,6 +13,7 @@ full sorted list.
 | `/start` / `/help` | Show help |
 | `/scrape` | Scrape and send results now |
 | `/status` | Show settings and last run |
+| `/host` | Server specs (CPU / RAM / disk) + live usage of them |
 | `/setinterval 30` | Auto-scrape every N minutes (min 10) |
 | `/stop` | Disable the auto schedule |
 | `/types http,socks4,socks5` | Protocols to scrape |
@@ -21,7 +22,19 @@ full sorted list.
 | `/workers auto\|60` · `/limit 3000` | Concurrency (auto tunes to the instance) / candidate cap |
 | `/check` | Send a `.txt` file with caption `/check` to re-test a list |
 
-## Render deployment
+## Altare deployment (current)
+
+The bot runs on an Altare **Generic — Python** app in Amsterdam
+(4 GB RAM / 125% CPU / 3 GB disk). `app.py` is a small launcher that makes the
+template's `.local` packages importable, writes `bot.log` + `heartbeat.txt`, and
+then runs `proxy_hub.py --bot`.
+
+Upload `proxy_hub.py`, `requirements.txt`, and `app.py` through **Files**, set the
+startup command to export `BOT_TOKEN`, `ADMIN_IDS`, `MAX_WORKERS=400`,
+`FAST_MODE=1`, and `TOP_SHOW=5`, then start the server. `/host` reports the
+container's limits and live CPU / RAM / disk usage.
+
+## Render deployment (legacy)
 
 The service runs as a Docker web service. The app starts a tiny health server on
 `$PORT` and uses `RENDER_EXTERNAL_URL` to ping itself every 10 minutes so a free
@@ -34,11 +47,12 @@ Environment variables:
 | `BOT_TOKEN` | Telegram bot token from @BotFather |
 | `ADMIN_IDS` | Comma-separated Telegram user IDs allowed to use the bot in private |
 | `DATA_DIR` | `/data` (ephemeral on Render) |
-| `DEFAULT_WORKERS` | `auto` (tunes to container CPU/RAM) |
+| `DEFAULT_WORKERS` | `auto` (tunes to container CPU / RAM / thread limit) |
 | `DEFAULT_MAX_CHECK` | `3000` |
 | `MAX_WORKERS` | Hard ceiling for `/workers` (default `400`) |
 | `FAST_MODE` | `1` skips the second HTTPS check (about 2× faster) |
 | `TOP_SHOW` | Fastest proxies listed in the chat message (default `5`) |
+| `HOST_DISK_MB` | Plan disk in MB, used by `/host` (e.g. `3072`) |
 | `AUTO_CHAT_ID` · `AUTO_INTERVAL_MIN` | Optional: re-create an auto schedule on every boot (survives free-tier restarts) |
 | `START_DELAY` | Seconds to wait before polling so rolling deploys don't collide |
 

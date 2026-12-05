@@ -28,6 +28,7 @@ Bot commands
   /start /help  /scrape  /status  /setinterval 30  /stop
   /types http,socks5  /country all|US,TR  /elite on|off
   /workers 200  /limit 8000  /check (send a .txt with caption /check)
+  /host (server specs + live CPU / RAM / disk usage)
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -102,7 +104,7 @@ ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip
 MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "400")))
 MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "30000")))
 TOP_SHOW = max(1, int(os.getenv("TOP_SHOW", "5")))  # fastest N shown in chat; full list in file
-_dw = os.getenv("DEFAULT_WORKERS", "60").strip().lower()
+_dw = os.getenv("DEFAULT_WORKERS", "0").strip().lower()
 DEFAULT_WORKERS = 0 if _dw in ("auto", "0") else max(30, int(_dw))
 FAST_MODE = os.getenv("FAST_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
 AUTO_CHAT_ID = os.getenv("AUTO_CHAT_ID", "").strip()
@@ -119,6 +121,8 @@ DEFAULTS = {
 }
 VALID_TYPES = ("http", "socks4", "socks5")
 MANUAL_COOLDOWN = 120          # seconds between manual /scrape per chat
+START_TS = time.time()         # process start, for /host uptime
+PLAN_DISK_MB = int(os.getenv("HOST_DISK_MB", "0") or 0)  # plan disk, 0 = host view
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -564,7 +568,7 @@ def parse_countries(value) -> List[str]:
 def _verify_pool(items: List[Tuple[str, str]], workers: int, desc: str,
                  fn: Callable[[Tuple[str, str]], Optional[ProxyResult]]) -> List[ProxyResult]:
     live: List[ProxyResult] = []
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    with ThreadPoolExecutor(max_workers=max(10, min(workers, thread_budget()))) as ex:
         futs = [ex.submit(fn, it) for it in items]
         it = as_completed(futs)
         if HAS_TQDM and sys.stdout.isatty():
@@ -580,7 +584,7 @@ def _verify_pool(items: List[Tuple[str, str]], workers: int, desc: str,
 
 
 def tcp_filter(proxies: List[str], workers: int) -> List[str]:
-    with ThreadPoolExecutor(max_workers=min(workers * 2, 600)) as ex:
+    with ThreadPoolExecutor(max_workers=max(10, min(workers, thread_budget()))) as ex:
         flags = list(ex.map(tcp_alive, proxies))
     return [p for p, ok in zip(proxies, flags) if ok]
 
@@ -839,7 +843,107 @@ def auto_workers() -> int:
     by_mem = int(mem_mb / 6.0)
     by_cpu = int(cpu * 800)
     n = min(by_mem, by_cpu)
+    # Never exceed the container's task limit (threads + processes).
+    pids = pids_limit()
+    if pids:
+        n = min(n, max(30, pids - 80))
     return max(30, min(n, MAX_WORKERS))
+
+
+# ---- hosting specs / live usage (cgroup v2 + v1) ----------------------------
+
+def _read_first(*paths: str) -> str:
+    for path in paths:
+        try:
+            return Path(path).read_text().strip()
+        except Exception:
+            continue
+    return ""
+
+
+def host_cpu_quota() -> float:
+    """CPU limit in cores, e.g. 1.25 for 125%."""
+    raw = _read_first("/sys/fs/cgroup/cpu.max")
+    if raw:
+        parts = raw.split()
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[1]) > 0:
+            return int(parts[0]) / int(parts[1])
+    quota = _read_first("/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+                        "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us")
+    period = _read_first("/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+                         "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us")
+    if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+        return int(quota) / int(period)
+    return float(os.cpu_count() or 1)
+
+
+def host_cpu_usec() -> int:
+    """Total CPU time used by this container, in microseconds."""
+    for line in _read_first("/sys/fs/cgroup/cpu.stat").splitlines():
+        if line.startswith("usage_usec "):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                break
+    raw = _read_first("/sys/fs/cgroup/cpuacct/cpuacct.usage",
+                      "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage")
+    return int(raw) // 1000 if raw.isdigit() else 0
+
+
+def host_mem() -> Tuple[int, int]:
+    """(used, limit) in bytes."""
+    limit_raw = _read_first("/sys/fs/cgroup/memory.max",
+                            "/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    used_raw = _read_first("/sys/fs/cgroup/memory.current",
+                           "/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    limit = int(limit_raw) if limit_raw.isdigit() and int(limit_raw) < (1 << 60) else 0
+    used = int(used_raw) if used_raw.isdigit() else 0
+    if not limit:
+        try:
+            page = os.sysconf("SC_PAGE_SIZE")
+            limit = page * os.sysconf("SC_PHYS_PAGES")
+            used = limit - page * os.sysconf("SC_AVPHYS_PAGES")
+        except (ValueError, OSError, AttributeError):
+            limit = used = 0
+    return used, limit
+
+
+def pids_limit() -> int:
+    """Container task (thread/process) limit, 0 if unknown."""
+    raw = _read_first("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max")
+    return int(raw) if raw.isdigit() else 0
+
+
+def thread_budget(reserve: int = 64) -> int:
+    """How many extra threads a pool can create without hitting pids.max."""
+    limit = pids_limit()
+    if not limit:
+        return 600
+    return max(30, limit - threading.active_count() - reserve)
+
+
+def dir_size(path: Path) -> int:
+    """Bytes actually used by the bot's own files (plan quota is separate)."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _size(n: int) -> str:
+    if n >= 1024 ** 3:
+        return f"{n / (1024 ** 3):.2f} GB"
+    return f"{n / (1024 ** 2):.0f} MB"
+
+
+def _bar(pct: float, width: int = 10) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = round(pct * width / 100)
+    return "█" * filled + "░" * (width - filled)
 
 
 def get_cfg(chat_id) -> dict:
@@ -962,7 +1066,8 @@ HELP = (
     "/country all  or  US,TR,DE\n"
     "/elite on|off\n"
     "/workers auto|60  ·  /limit 3000\n"
-    "/check — send a .txt file with caption /check to re-test a list\n\n"
+    "/check — send a .txt file with caption /check to re-test a list\n"
+    "/host — server specs + live CPU/RAM/disk usage\n\n"
     "Admins only for changes in groups."
 )
 
@@ -987,6 +1092,46 @@ async def cmd_status(update, context):
         lines.append(f"Last run: <code>{cfg['last_run'][:19]}</code>")
     for t, n in (cfg.get("last_results") or {}).items():
         lines.append(f"• {t}: <b>{n}</b>")
+    lines.append("Host: <code>/host</code> for specs &amp; live usage")
+    await reply(update, "\n".join(lines))
+
+
+async def cmd_host(update, context):
+    """Show the server's limits and the bot's live usage of them."""
+    quota = host_cpu_quota()
+    t0, c0 = time.monotonic(), host_cpu_usec()
+    await asyncio.sleep(0.6)
+    t1, c1 = time.monotonic(), host_cpu_usec()
+    cpu_pct = max(0.0, (c1 - c0) / max(1.0, (t1 - t0) * 1_000_000) * 100.0)
+
+    used, limit = host_mem()
+    du = shutil.disk_usage(str(DATA_DIR))
+    used_disk = dir_size(DATA_DIR)
+    plan_disk = PLAN_DISK_MB * 1024 * 1024 if PLAN_DISK_MB else du.total
+    mem_pct = used / limit * 100 if limit else 0.0
+    disk_pct = used_disk / plan_disk * 100 if plan_disk else 0.0
+    cpu_pct_of_quota = cpu_pct / (quota * 100) * 100 if quota else 0.0
+
+    place = os.getenv("P_SERVER_LOCATION", "").strip()
+    title = "Hosting — " + html.escape(place) if place else "Hosting"
+    up = int(time.time() - START_TS)
+    up_h, up_m = up // 3600, (up % 3600) // 60
+    cfg = get_cfg(update.effective_chat.id)
+
+    lines = [
+        f"🖥 <b>{title}</b>",
+        f"Node: <code>{html.escape(socket.gethostname())}</code>",
+        f"CPU: <code>{quota:g} cores</code> ({quota * 100:.0f}% quota)",
+        f"RAM: <code>{_size(limit)}</code>",
+        f"Disk: <code>{_size(plan_disk)}</code>",
+        "",
+        "📊 <b>Live usage</b>",
+        f"Status: <code>online</code> · uptime <code>{up_h}h {up_m}m</code>",
+        f"CPU: <code>{cpu_pct:.1f}%</code> of {quota * 100:.0f}%  {_bar(cpu_pct_of_quota)}",
+        f"RAM: <code>{_size(used)}</code> / {_size(limit)} ({mem_pct:.1f}%)  {_bar(mem_pct)}",
+        f"Disk: <code>{_size(used_disk)}</code> / {_size(plan_disk)} ({disk_pct:.1f}%)  {_bar(disk_pct)}",
+        f"Threads: <code>{threading.active_count()}</code> / {pids_limit() or '?'} limit · Workers: <code>{cfg['workers']}</code>",
+    ]
     await reply(update, "\n".join(lines))
 
 
@@ -1105,7 +1250,7 @@ async def cmd_workers(update, context):
         if not await need_admin(update, context):
             return
         v = auto_workers()
-        set_cfg(update.effective_chat.id, workers=v)
+        set_cfg(update.effective_chat.id, workers=0)  # 0 = re-tune on every boot
         await reply(update, f"✅ workers → auto ({v}, max {MAX_WORKERS})")
         return
     await _num_cmd(update, context, "workers", 30, MAX_WORKERS)
@@ -1219,6 +1364,15 @@ def run_bot() -> None:
     start_health_server()
     start_keepalive()
     logger.info("auto workers: %d (max %d, fast=%s)", auto_workers(), MAX_WORKERS, FAST_MODE)
+    try:
+        _mu, _ml = host_mem()
+        _disk = PLAN_DISK_MB * 1048576 if PLAN_DISK_MB else shutil.disk_usage(str(DATA_DIR)).total
+        logger.info("host limits: %.2f cores, RAM %d/%d MB, disk %d/%d MB, pids %s, thread budget %d",
+                    host_cpu_quota(), _mu // 1048576, _ml // 1048576,
+                    dir_size(DATA_DIR) // 1048576, _disk // 1048576,
+                    pids_limit() or "?", thread_budget())
+    except Exception:
+        logger.exception("host limits unavailable")
     # On rolling deploys Render starts the new container before stopping the old one.
     # If both poll getUpdates at the same time Telegram kills one with a Conflict and
     # that instance goes deaf for good. Health is already up, so Render retires the old
@@ -1240,7 +1394,8 @@ def run_bot() -> None:
     for name, fn in (("start", cmd_start), ("help", cmd_start), ("scrape", cmd_scrape),
                      ("status", cmd_status), ("setinterval", cmd_setinterval), ("stop", cmd_stop),
                      ("types", cmd_types), ("country", cmd_country), ("elite", cmd_elite),
-                     ("workers", cmd_workers), ("limit", cmd_limit), ("check", cmd_check)):
+                     ("workers", cmd_workers), ("limit", cmd_limit), ("check", cmd_check),
+                     ("host", cmd_host)):
         app.add_handler(CommandHandler(name, fn, filters=src))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/check"), cmd_check))
     logger.info("Bot starting…")
