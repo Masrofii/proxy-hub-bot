@@ -16,7 +16,7 @@ requests, geolocates the exits, and posts the live results to Telegram.
 | `/types http,socks4,socks5` | Protocols to scrape |
 | `/country all` or `/country US,TR,DE` | Country filter |
 | `/elite on\|off` | Elite (non-leaking) proxies only |
-| `/workers 60` · `/limit 3000` | Concurrency / candidate cap |
+| `/workers auto\|60` · `/limit 3000` | Concurrency (auto tunes to the instance) / candidate cap |
 | `/check` | Send a `.txt` file with caption `/check` to re-test a list |
 
 ## Render deployment

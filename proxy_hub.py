@@ -75,6 +75,7 @@ except ImportError:
 try:
     from telegram import Update
     from telegram.constants import ChatType
+    from telegram.request import HTTPXRequest
     from telegram.ext import (
         Application, ApplicationHandlerStop, CommandHandler, ContextTypes,
         MessageHandler, TypeHandler, filters,
@@ -98,14 +99,20 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
 ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
+MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "400")))
+MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "30000")))
+_dw = os.getenv("DEFAULT_WORKERS", "60").strip().lower()
+DEFAULT_WORKERS = 0 if _dw in ("auto", "0") else max(30, int(_dw))
+FAST_MODE = os.getenv("FAST_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+
 DEFAULTS = {
     "types": ["http", "socks5"],
     "country": "all",          # "all" or "US,TR,DE"
     "elite_only": False,
     "interval_min": 0,         # 0 = no auto schedule
-    "workers": int(os.getenv("DEFAULT_WORKERS", "60")),
+    "workers": DEFAULT_WORKERS,
     "max_show": int(os.getenv("DEFAULT_MAX_SHOW", "25")),
-    "max_check": int(os.getenv("DEFAULT_MAX_CHECK", "3000")),
+    "max_check": min(int(os.getenv("DEFAULT_MAX_CHECK", "3000")), MAX_CHECK_CAP),
 }
 VALID_TYPES = ("http", "socks4", "socks5")
 MANUAL_COOLDOWN = 120          # seconds between manual /scrape per chat
@@ -450,6 +457,8 @@ def compute_score(r: ProxyResult) -> float:
 
 
 def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyResult]:
+    if FAST_MODE:
+        timeout = min(timeout, 6.0)
     proxies = proxy_dict(ptype, proxy)
     res = ProxyResult(proxy=proxy, protocol=ptype)
     headers_seen: Dict[str, str] = {}
@@ -491,11 +500,12 @@ def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyRe
 
     res.anonymity = classify_anonymity(headers_seen, origin, real_ip()) if have_headers else "unknown"
 
-    try:
-        res.https = requests.get("https://httpbin.org/ip", proxies=proxies, timeout=timeout + 2,
-                                 headers={"User-Agent": UA}).status_code == 200
-    except Exception:
-        res.https = False
+    if not FAST_MODE:
+        try:
+            res.https = requests.get("https://httpbin.org/ip", proxies=proxies, timeout=timeout + 2,
+                                     headers={"User-Agent": UA}).status_code == 200
+        except Exception:
+            res.https = False
 
     res.score = compute_score(res)
     return res
@@ -772,10 +782,57 @@ def save_settings() -> None:
 SETTINGS: Dict[str, dict] = load_settings()
 
 
+def _cgroup_text(path: str) -> str:
+    try:
+        return Path(path).read_text().strip()
+    except Exception:
+        return ""
+
+
+def auto_workers() -> int:
+    """Pick the highest safe thread count for this container."""
+    mem_mb = 0.0
+    for path in ("/sys/fs/cgroup/memory.max",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        raw = _cgroup_text(path)
+        if raw.isdigit():
+            n = int(raw)
+            if n < (1 << 60):  # ignore cgroup v1's "unlimited" sentinel
+                mem_mb = n / (1024 * 1024)
+                break
+    if not mem_mb:
+        try:
+            mem_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 * 1024)
+        except (ValueError, OSError, AttributeError):
+            mem_mb = 512.0
+
+    cpu = 0.0
+    raw = _cgroup_text("/sys/fs/cgroup/cpu.max")
+    if raw:
+        parts = raw.split()
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[1]) > 0:
+            cpu = int(parts[0]) / int(parts[1])
+    if not cpu:
+        quota = _cgroup_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        period = _cgroup_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+            cpu = int(quota) / int(period)
+    if not cpu:
+        cpu = float(os.cpu_count() or 1)
+
+    # ~6 MB of RAM per active verifier; ~800 I/O-bound threads per full core.
+    by_mem = int(mem_mb / 6.0)
+    by_cpu = int(cpu * 800)
+    n = min(by_mem, by_cpu)
+    return max(30, min(n, MAX_WORKERS))
+
+
 def get_cfg(chat_id) -> dict:
     cfg = SETTINGS.setdefault(str(chat_id), {})
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, list(v) if isinstance(v, list) else v)
+    if not cfg.get("workers"):
+        cfg["workers"] = auto_workers()
     return cfg
 
 
@@ -795,14 +852,20 @@ async def reply(update, text: str, html_mode: bool = True):
 
 async def is_admin(update, context) -> bool:
     chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
-    if chat.type in (ChatType.PRIVATE, ChatType.CHANNEL):
+    if chat is None:
+        return False
+    if chat.type == ChatType.PRIVATE:
+        return user is not None and (not ADMIN_IDS or str(user.id) in ADMIN_IDS)
+    if chat.type == ChatType.CHANNEL:
+        # Only channel admins can post in a channel.
         return True
+    if ADMIN_IDS:
+        # Strict mode: only the configured IDs can change settings, even in groups.
+        return user is not None and str(user.id) in ADMIN_IDS
     if msg is not None and msg.sender_chat is not None and msg.sender_chat.id == chat.id:
-        return True  # anonymous group admin
+        return True  # anonymous group admin (no ADMIN_IDS configured)
     if user is None:
         return False
-    if str(user.id) in ADMIN_IDS:
-        return True
     try:
         m = await context.bot.get_chat_member(chat.id, user.id)
         return m.status in ("administrator", "creator")
@@ -883,7 +946,7 @@ HELP = (
     "/types http,socks4,socks5\n"
     "/country all  or  US,TR,DE\n"
     "/elite on|off\n"
-    "/workers 200  ·  /limit 8000\n"
+    "/workers auto|60  ·  /limit 3000\n"
     "/check — send a .txt file with caption /check to re-test a list\n\n"
     "Admins only for changes in groups."
 )
@@ -1023,11 +1086,18 @@ async def _num_cmd(update, context, key: str, lo: int, hi: int):
 
 
 async def cmd_workers(update, context):
-    await _num_cmd(update, context, "workers", 30, 400)
+    if context.args and context.args[0].lower() in ("auto", "max"):
+        if not await need_admin(update, context):
+            return
+        v = auto_workers()
+        set_cfg(update.effective_chat.id, workers=v)
+        await reply(update, f"✅ workers → auto ({v}, max {MAX_WORKERS})")
+        return
+    await _num_cmd(update, context, "workers", 30, MAX_WORKERS)
 
 
 async def cmd_limit(update, context):
-    await _num_cmd(update, context, "max_check", 500, 30000)
+    await _num_cmd(update, context, "max_check", 500, MAX_CHECK_CAP)
 
 
 async def cmd_check(update, context):
@@ -1123,7 +1193,15 @@ def run_bot() -> None:
         sys.exit("Set BOT_TOKEN environment variable (token from @BotFather).")
     start_health_server()
     start_keepalive()
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    logger.info("auto workers: %d (max %d, fast=%s)", auto_workers(), MAX_WORKERS, FAST_MODE)
+    updates_req = HTTPXRequest(connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
+    send_req = HTTPXRequest(connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
+    app = (Application.builder()
+           .token(TOKEN)
+           .request(send_req)
+           .get_updates_request(updates_req)
+           .post_init(post_init)
+           .build())
     app.add_handler(TypeHandler(Update, gate), group=-1)
     src = filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST  # channels too
     for name, fn in (("start", cmd_start), ("help", cmd_start), ("scrape", cmd_scrape),
