@@ -1,0 +1,4 @@
+requests
+pysocks
+tqdm
+python-telegram-bot[job-queue]>=21,<23

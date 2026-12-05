@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+proxies_out/
+bot_settings.json
+cidr_cache/
+.env

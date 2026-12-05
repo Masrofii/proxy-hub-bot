@@ -1,0 +1,1215 @@
+#!/usr/bin/env python3
+"""
+PROXY HUB — scraper + verifier + Telegram bot in ONE file
+=========================================================
+Merge of ultimate_proxy_scraper.py + proxy_telegram_bot.py.
+
+Modes
+  python proxy_hub.py --bot                 # Telegram bot (groups / channels / private)
+  python proxy_hub.py --once                # scrape once and post to CHAT_IDS (for cron / GitHub Actions)
+  python proxy_hub.py                       # plain CLI scrape -> files in ./proxies_out
+  python proxy_hub.py -c -i 15              # CLI continuous
+  python proxy_hub.py --check-file my.txt   # re-check an existing list
+
+Pipeline per protocol
+  fetch 50+ sources  ->  CIDR country gate  ->  TCP pre-check (kills ~90% dead fast)
+  -> real verification (latency, exit IP, anonymity, HTTPS)  ->  batch geo-lookup
+  -> country / elite filters  ->  sorted by ping
+
+Env vars
+  BOT_TOKEN       Telegram bot token (required for --bot / --once)
+  CHAT_IDS        comma separated chat ids for --once
+  ALLOWED_CHATS   (optional) comma separated chat ids allowed to use the bot
+  ADMIN_IDS       (optional) comma separated user ids that are always admin
+  DATA_DIR        (optional) where settings / cache / output live
+  PORT            (optional) if set, a tiny health server starts (Render/Koyeb/HF)
+
+Bot commands
+  /start /help  /scrape  /status  /setinterval 30  /stop
+  /types http,socks5  /country all|US,TR  /elite on|off
+  /workers 200  /limit 8000  /check (send a .txt with caption /check)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import bisect
+import html
+import io
+import ipaddress
+import json
+import logging
+import os
+import random
+import re
+import socket
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+try:
+    import requests
+except ImportError:
+    print("pip install requests")
+    sys.exit(1)
+
+try:
+    import socks  # noqa: F401  (PySocks)
+    HAS_SOCKS = True
+except ImportError:
+    HAS_SOCKS = False
+
+try:
+    from tqdm import tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
+
+try:
+    from telegram import Update
+    from telegram.constants import ChatType
+    from telegram.ext import (
+        Application, ApplicationHandlerStop, CommandHandler, ContextTypes,
+        MessageHandler, TypeHandler, filters,
+    )
+    HAS_TG = True
+except ImportError:
+    HAS_TG = False
+
+# ============================================================================
+# CONFIG
+# ============================================================================
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR))
+OUT_DIR = DATA_DIR / "proxies_out"
+CIDR_DIR = DATA_DIR / "cidr_cache"
+SETTINGS_FILE = DATA_DIR / "bot_settings.json"
+for _d in (DATA_DIR, OUT_DIR, CIDR_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+TOKEN = os.getenv("BOT_TOKEN", "")
+ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
+ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+
+DEFAULTS = {
+    "types": ["http", "socks5"],
+    "country": "all",          # "all" or "US,TR,DE"
+    "elite_only": False,
+    "interval_min": 0,         # 0 = no auto schedule
+    "workers": int(os.getenv("DEFAULT_WORKERS", "60")),
+    "max_show": int(os.getenv("DEFAULT_MAX_SHOW", "25")),
+    "max_check": int(os.getenv("DEFAULT_MAX_CHECK", "3000")),
+}
+VALID_TYPES = ("http", "socks4", "socks5")
+MANUAL_COOLDOWN = 120          # seconds between manual /scrape per chat
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+APNIC = "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"
+EXTRA_CIDR = [
+    "https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv4/{cc}.cidr",
+    "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv4-aggregated.txt",
+]
+
+# (url, kind) — httpbin first: it is the only one that echoes request headers
+ECHO_ENDPOINTS = [
+    "http://httpbin.org/get",
+    "http://ip-api.com/json",
+    "https://api.ipify.org?format=json",
+    "http://ifconfig.co/json",
+]
+LEAK_HEADERS = {
+    "x-forwarded-for", "x-real-ip", "via", "forwarded", "forwarded-for",
+    "x-proxy-id", "client-ip", "x-client-ip", "proxy-connection", "x-forwarded",
+}
+
+logging.basicConfig(format="%(asctime)s [%(levelname)s] %(message)s", level=logging.INFO)
+logger = logging.getLogger("proxy_hub")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+# ============================================================================
+# DATA MODEL
+# ============================================================================
+@dataclass
+class ProxyResult:
+    proxy: str
+    protocol: str
+    latency_ms: float = 99999.0
+    country: str = ""
+    exit_ip: str = ""
+    anonymity: str = "unknown"
+    https: bool = False
+    score: float = 0.0
+
+    def line(self, with_proto: bool = False) -> str:
+        return f"{self.protocol}://{self.proxy}" if with_proto else self.proxy
+
+
+# ============================================================================
+# PARSING
+# ============================================================================
+PROXY_RE = re.compile(
+    r"(?:(?P<proto>https?|socks[45])://)?"
+    r"(?:(?P<user>[^:@/\s<>\"']+):(?P<pass>[^@/\s<>\"']+)@)?"
+    r"(?<![\d.])(?P<host>(?:\d{1,3}\.){3}\d{1,3}):(?P<port>\d{1,5})(?!\d)",
+    re.I,
+)
+HTML_ROW_RE = re.compile(
+    r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})\s*</td>\s*<td[^>]*>\s*(\d{2,5})\s*</td>", re.I
+)
+
+
+def _valid_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
+def iter_proxies(text: str) -> Iterable[Tuple[str, str]]:
+    """Yield (protocol_hint, proxy) — hint is '' if the line had no scheme."""
+    for m in PROXY_RE.finditer(text):
+        host, port = m.group("host"), int(m.group("port"))
+        if not (1 <= port <= 65535) or not _valid_host(host):
+            continue
+        hint = (m.group("proto") or "").lower()
+        hint = "http" if hint == "https" else hint
+        user, pw = m.group("user"), m.group("pass")
+        yield hint, (f"{user}:{pw}@{host}:{port}" if user and pw else f"{host}:{port}")
+    for host, port in HTML_ROW_RE.findall(text):
+        if 1 <= int(port) <= 65535 and _valid_host(host):
+            yield "", f"{host}:{port}"
+
+
+def parse_proxies(text: str) -> Set[str]:
+    return {p for _, p in iter_proxies(text)}
+
+
+# ============================================================================
+# COUNTRY CIDR GATE
+# ============================================================================
+_range_cache: Dict[str, Tuple[List[int], List[int]]] = {}
+_cache_lock = threading.Lock()
+
+
+def _merge_ranges(ranges: List[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    ranges.sort()
+    starts: List[int] = []
+    ends: List[int] = []
+    for s, e in ranges:
+        if ends and s <= ends[-1] + 1:
+            ends[-1] = max(ends[-1], e)
+        else:
+            starts.append(s)
+            ends.append(e)
+    return starts, ends
+
+
+def load_country_ranges(cc: str, force: bool = False) -> Tuple[List[int], List[int]]:
+    """Return merged (starts, ends). Empty lists = no data (gate disabled)."""
+    cc = cc.upper()
+    with _cache_lock:
+        if cc in _range_cache and not force:
+            return _range_cache[cc]
+
+    cache_file = CIDR_DIR / f"{cc.lower()}.txt"
+    nets: Set[str] = set()
+    if cache_file.exists() and not force:
+        nets = {l.split()[0] for l in cache_file.read_text().splitlines()
+                if l.strip() and not l.startswith("#")}
+
+    if not nets:
+        logger.info("fetching CIDR data for %s ...", cc)
+        for tmpl in EXTRA_CIDR:
+            try:
+                r = requests.get(tmpl.format(cc=cc.lower()), timeout=25, headers={"User-Agent": UA})
+                if r.status_code == 200:
+                    for line in r.text.splitlines():
+                        line = line.strip()
+                        if line and not line.startswith("#") and "/" in line:
+                            nets.add(line.split()[0])
+            except Exception:
+                pass
+        if not nets:  # fallback: APNIC delegation file (only covers APNIC countries)
+            try:
+                r = requests.get(APNIC, timeout=90, headers={"User-Agent": UA})
+                for line in r.text.splitlines():
+                    p = line.split("|")
+                    if len(p) >= 5 and p[1] == cc and p[2] == "ipv4":
+                        first = ipaddress.IPv4Address(p[3])
+                        last = ipaddress.IPv4Address(int(first) + int(p[4]) - 1)
+                        for n in ipaddress.summarize_address_range(first, last):
+                            nets.add(str(n))
+            except Exception as e:
+                logger.warning("apnic failed: %s", e)
+        if nets:
+            cache_file.write_text("\n".join(sorted(nets)))
+
+    ranges: List[Tuple[int, int]] = []
+    for n in nets:
+        try:
+            net = ipaddress.ip_network(n, strict=False)
+            ranges.append((int(net.network_address), int(net.broadcast_address)))
+        except ValueError:
+            pass
+    merged = _merge_ranges(ranges)
+    with _cache_lock:
+        _range_cache[cc] = merged
+    if not merged[0]:
+        logger.warning("no CIDR data for %s — gate disabled for it", cc)
+    return merged
+
+
+def build_gate(countries: List[str], force: bool = False) -> Optional[Callable[[str], bool]]:
+    """Union gate for several countries. None if 'all' or any country lacks data."""
+    if not countries or "ALL" in countries:
+        return None
+    all_ranges: List[Tuple[int, int]] = []
+    for cc in countries:
+        starts, ends = load_country_ranges(cc, force)
+        if not starts:
+            return None
+        all_ranges += list(zip(starts, ends))
+    starts, ends = _merge_ranges(all_ranges)
+
+    def gate(ip: str) -> bool:
+        try:
+            n = int(ipaddress.IPv4Address(ip))
+        except ValueError:
+            return False
+        i = bisect.bisect_right(starts, n) - 1
+        return i >= 0 and n <= ends[i]
+
+    return gate
+
+
+# ============================================================================
+# SOURCES
+# ============================================================================
+def build_sources(countries: List[str]) -> Dict[str, List[str]]:
+    ccs = [c for c in countries if c != "ALL"]
+    gh = "https://raw.githubusercontent.com/"
+
+    def api_variants(make: Callable[[Optional[str]], str]) -> List[str]:
+        return [make(c) for c in ccs] if ccs else [make(None)]
+
+    def proxyscrape(proto):
+        return api_variants(lambda c: "https://api.proxyscrape.com/v2/?request=displayproxies"
+                            f"&protocol={proto}&timeout=10000" + (f"&country={c}" if c else ""))
+
+    def pld(proto):
+        return api_variants(lambda c: f"https://www.proxy-list.download/api/v1/get?type={proto}"
+                            + (f"&country={c}" if c else ""))
+
+    def geonode(proto, pages):
+        out = []
+        for c in (ccs or [None]):
+            for pg in range(1, pages + 1):
+                out.append("https://proxylist.geonode.com/api/proxy-list?limit=500"
+                           f"&page={pg}&sort_by=lastChecked&sort_type=desc&protocols={proto}"
+                           + (f"&country={c}" if c else ""))
+        return out
+
+    http = (
+        proxyscrape("http") + geonode("http", 3) + pld("http")
+        + [gh + p for p in (
+            "monosans/proxy-list/main/proxies/http.txt",
+            "TheSpeedX/PROXY-List/master/http.txt",
+            "proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+            "proxmint/free-proxy-list/main/proxies/http.txt",
+            "proxio-io/proxy-list/main/http.txt",
+            "VPSLabCloud/VPSLab-Free-Proxy-List/main/http_all.txt",
+            "mmpx12/proxy-list/master/http.txt",
+            "roosterkid/openproxylist/main/HTTPS_RAW.txt",
+            "ShiftyTR/Proxy-List/master/http.txt",
+            "clarketm/proxy-list/master/proxy-list-raw.txt",
+            "Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+            "prxchk/proxy-list/main/http.txt",
+            "rdavydov/proxy-list/main/proxies/http.txt",
+            "officialputuid/KangProxy/KangProxy/http/http.txt",
+            "ALIILAPRO/Proxy/main/http.txt",
+            "sunny9577/proxy-scraper/master/proxies.txt",
+            "jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt",
+            "MuRongPIG/Proxy-Master/main/http.txt",
+            "Anonym0usWork1221/Free-Proxies/main/proxy_files/http_proxies.txt",
+            "maximilianfeix/free-proxy-list/main/http.txt",
+        )]
+        + ["https://free-proxy-list.net/", "https://www.sslproxies.org/",
+           "https://www.us-proxy.org/", "https://spys.me/proxy.txt"]
+    )
+    socks4 = (
+        proxyscrape("socks4") + geonode("socks4", 2) + pld("socks4")
+        + [gh + p for p in (
+            "monosans/proxy-list/main/proxies/socks4.txt",
+            "TheSpeedX/PROXY-List/master/socks4.txt",
+            "proxifly/free-proxy-list/main/proxies/protocols/socks4/data.txt",
+            "proxio-io/proxy-list/main/socks4.txt",
+            "VPSLabCloud/VPSLab-Free-Proxy-List/main/socks4_all.txt",
+            "mmpx12/proxy-list/master/socks4.txt",
+            "roosterkid/openproxylist/main/SOCKS4_RAW.txt",
+            "prxchk/proxy-list/main/socks4.txt",
+            "officialputuid/KangProxy/KangProxy/socks4/socks4.txt",
+            "Anonym0usWork1221/Free-Proxies/main/proxy_files/socks4_proxies.txt",
+            "maximilianfeix/free-proxy-list/main/socks4.txt",
+        )]
+    )
+    socks5 = (
+        proxyscrape("socks5") + geonode("socks5", 2) + pld("socks5")
+        + [gh + p for p in (
+            "monosans/proxy-list/main/proxies/socks5.txt",
+            "TheSpeedX/PROXY-List/master/socks5.txt",
+            "proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt",
+            "hookzof/socks5_list/master/proxy.txt",
+            "proxio-io/proxy-list/main/socks5.txt",
+            "VPSLabCloud/VPSLab-Free-Proxy-List/main/socks5_all.txt",
+            "mmpx12/proxy-list/master/socks5.txt",
+            "roosterkid/openproxylist/main/SOCKS5_RAW.txt",
+            "prxchk/proxy-list/main/socks5.txt",
+            "ALIILAPRO/Proxy/main/socks5.txt",
+            "officialputuid/KangProxy/KangProxy/socks5/socks5.txt",
+            "jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt",
+            "Anonym0usWork1221/Free-Proxies/main/proxy_files/socks5_proxies.txt",
+            "maximilianfeix/free-proxy-list/main/socks5.txt",
+        )]
+    )
+    return {"http": http, "socks4": socks4, "socks5": socks5}
+
+
+def fetch_source(session: requests.Session, url: str) -> Set[str]:
+    try:
+        r = session.get(url, timeout=20, headers={"User-Agent": UA})
+        if r.status_code != 200:
+            return set()
+        if "geonode.com" in url:
+            try:
+                return {f"{i['ip']}:{i['port']}" for i in r.json().get("data", [])
+                        if i.get("ip") and i.get("port")}
+            except Exception:
+                pass
+        return parse_proxies(r.text)
+    except Exception:
+        return set()
+
+
+# ============================================================================
+# VERIFICATION
+# ============================================================================
+_real_ip_cache: Optional[str] = None
+_real_ip_lock = threading.Lock()
+
+
+def real_ip() -> str:
+    global _real_ip_cache
+    with _real_ip_lock:
+        if _real_ip_cache is None:
+            try:
+                _real_ip_cache = requests.get("https://api.ipify.org", timeout=8).text.strip()
+            except Exception:
+                _real_ip_cache = ""
+        return _real_ip_cache
+
+
+def tcp_alive(proxy: str, timeout: float = 3.5) -> bool:
+    host, port = proxy.rsplit("@", 1)[-1].rsplit(":", 1)
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def proxy_dict(ptype: str, proxy: str) -> Dict[str, str]:
+    scheme = "socks5h" if ptype == "socks5" else ptype
+    url = f"{scheme}://{proxy}"
+    return {"http": url, "https": url}
+
+
+def classify_anonymity(headers: Dict[str, str], origin: str, my_ip: str) -> str:
+    blob = " ".join(headers.values()) + " " + origin
+    if my_ip and my_ip in blob:
+        return "transparent"
+    if any(h in headers for h in LEAK_HEADERS) or "," in origin:
+        return "anonymous"
+    return "elite"
+
+
+def compute_score(r: ProxyResult) -> float:
+    lat = max(0.0, 3000 - r.latency_ms) / 30.0
+    anon = {"elite": 40, "anonymous": 20, "transparent": 0}.get(r.anonymity, 5)
+    return round(lat + anon + (15 if r.https else 0), 1)
+
+
+def verify_one(ptype: str, proxy: str, timeout: float = 8.0) -> Optional[ProxyResult]:
+    proxies = proxy_dict(ptype, proxy)
+    res = ProxyResult(proxy=proxy, protocol=ptype)
+    headers_seen: Dict[str, str] = {}
+    have_headers = False
+    origin = ""
+
+    for url in ECHO_ENDPOINTS:
+        t0 = time.perf_counter()
+        try:
+            r = requests.get(url, proxies=proxies, timeout=timeout,
+                             headers={"User-Agent": UA}, allow_redirects=False)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw = next((str(data[k]) for k in ("origin", "query", "ip") if data.get(k)), "")
+        exit_ip = raw.split(",")[0].strip()
+        try:
+            ipaddress.ip_address(exit_ip)
+        except ValueError:
+            continue
+        res.latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+        res.exit_ip, origin = exit_ip, raw
+        for k in ("countryCode", "country_iso", "country_code"):
+            v = str(data.get(k) or "")
+            if len(v) == 2 and v.isalpha():
+                res.country = v.upper()
+                break
+        if isinstance(data.get("headers"), dict):
+            headers_seen = {k.lower(): str(v) for k, v in data["headers"].items()}
+            have_headers = True
+        break
+
+    if not res.exit_ip:
+        return None
+
+    res.anonymity = classify_anonymity(headers_seen, origin, real_ip()) if have_headers else "unknown"
+
+    try:
+        res.https = requests.get("https://httpbin.org/ip", proxies=proxies, timeout=timeout + 2,
+                                 headers={"User-Agent": UA}).status_code == 200
+    except Exception:
+        res.https = False
+
+    res.score = compute_score(res)
+    return res
+
+
+def geolocate(results: List[ProxyResult]) -> None:
+    """Fill missing countries via ip-api batch endpoint (100 IPs / request, 15 req/min)."""
+    ips = sorted({r.exit_ip for r in results if not r.country and r.exit_ip})
+    mapping: Dict[str, str] = {}
+    for i in range(0, len(ips), 100):
+        chunk = ips[i:i + 100]
+        for attempt in range(2):
+            try:
+                resp = requests.post("http://ip-api.com/batch?fields=query,countryCode",
+                                     json=chunk, timeout=20)
+                if resp.status_code == 429:
+                    time.sleep(int(resp.headers.get("X-Ttl", "15")) + 1)
+                    continue
+                for row in resp.json():
+                    if row.get("countryCode"):
+                        mapping[row["query"]] = row["countryCode"].upper()
+                break
+            except Exception:
+                break
+        time.sleep(4.2)
+    for r in results:
+        if not r.country:
+            r.country = mapping.get(r.exit_ip, "")
+
+
+# ============================================================================
+# SCRAPE PIPELINE
+# ============================================================================
+def parse_countries(value) -> List[str]:
+    if isinstance(value, (list, tuple)):
+        value = ",".join(value)
+    ccs = [c.strip().upper() for c in re.split(r"[,\s]+", str(value or "all")) if c.strip()]
+    return ["ALL"] if not ccs or "ALL" in ccs else ccs
+
+
+def _verify_pool(items: List[Tuple[str, str]], workers: int, desc: str,
+                 fn: Callable[[Tuple[str, str]], Optional[ProxyResult]]) -> List[ProxyResult]:
+    live: List[ProxyResult] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(fn, it) for it in items]
+        it = as_completed(futs)
+        if HAS_TQDM and sys.stdout.isatty():
+            it = tqdm(it, total=len(futs), desc=desc, unit="p", leave=False)
+        for fut in it:
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r:
+                live.append(r)
+    return live
+
+
+def tcp_filter(proxies: List[str], workers: int) -> List[str]:
+    with ThreadPoolExecutor(max_workers=min(workers * 2, 600)) as ex:
+        flags = list(ex.map(tcp_alive, proxies))
+    return [p for p, ok in zip(proxies, flags) if ok]
+
+
+def finalize(live: List[ProxyResult], countries: List[str], elite_only: bool) -> List[ProxyResult]:
+    geolocate(live)
+    out = []
+    for r in live:
+        if "ALL" not in countries and r.country and r.country not in countries:
+            continue
+        if elite_only and r.anonymity != "elite":
+            continue
+        out.append(r)
+    out.sort(key=lambda r: r.latency_ms)
+    return out
+
+
+def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
+               workers: int = 200, max_check: int = 8000, do_verify: bool = True,
+               refresh_cidrs: bool = False) -> Dict[str, List[ProxyResult]]:
+    countries = parse_countries(countries)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA})
+    sources = build_sources(countries)
+    gate = build_gate(countries, force=refresh_cidrs)
+    results: Dict[str, List[ProxyResult]] = {t: [] for t in types}
+
+    for ptype in types:
+        if ptype in ("socks4", "socks5") and not HAS_SOCKS:
+            logger.warning("PySocks missing — skipping %s (pip install pysocks)", ptype)
+            continue
+
+        collected: Set[str] = set()
+        urls = sources.get(ptype, [])
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            futs = {ex.submit(fetch_source, session, u): u for u in urls}
+            for fut in as_completed(futs):
+                got = fut.result()
+                logger.debug("[%5d] %s", len(got), futs[fut])
+                collected |= got
+        logger.info("[%s] raw unique: %d", ptype, len(collected))
+
+        cand = [p for p in collected if gate is None or gate(p.rsplit("@", 1)[-1].split(":")[0])]
+        if gate:
+            logger.info("[%s] country gate: %d", ptype, len(cand))
+        random.shuffle(cand)
+        if max_check > 0:
+            cand = cand[:max_check]
+
+        if not do_verify:
+            results[ptype] = [ProxyResult(proxy=p, protocol=ptype) for p in cand]
+            continue
+
+        cand = tcp_filter(cand, workers)
+        logger.info("[%s] tcp-alive: %d", ptype, len(cand))
+
+        live = _verify_pool([(ptype, p) for p in cand], workers, f"verify {ptype}",
+                            lambda it: verify_one(*it))
+        results[ptype] = finalize(live, countries, elite_only)
+        logger.info("[%s] live: %d", ptype, len(results[ptype]))
+    return results
+
+
+def check_list(items: Dict[str, str], workers: int = 150, elite_only: bool = False,
+               max_items: int = 5000) -> Dict[str, List[ProxyResult]]:
+    """items: proxy -> protocol hint ('' = unknown, try http/socks5/socks4)."""
+    proxies = list(items)[:max_items]
+    proxies = tcp_filter(proxies, workers)
+    order = ["http"] + (["socks5", "socks4"] if HAS_SOCKS else [])
+
+    def try_all(proxy: str) -> Optional[ProxyResult]:
+        hint = items.get(proxy, "")
+        for pt in ([hint] if hint in VALID_TYPES else order):
+            if pt in ("socks4", "socks5") and not HAS_SOCKS:
+                continue
+            r = verify_one(pt, proxy)
+            if r:
+                return r
+        return None
+
+    live = _verify_pool([(p, p) for p in proxies], workers, "check", lambda it: try_all(it[0]))
+    live = finalize(live, ["ALL"], elite_only)
+    out: Dict[str, List[ProxyResult]] = {}
+    for r in live:
+        out.setdefault(r.protocol, []).append(r)
+    return out
+
+
+# ============================================================================
+# FORMATTING
+# ============================================================================
+TITLES = {"http": "HTTP Proxies", "socks4": "SOCKS4 Proxies", "socks5": "SOCKS5 Proxies"}
+
+
+def flag(cc: str) -> str:
+    if len(cc) == 2 and cc.isalpha():
+        return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc.upper())
+    return "🌐"
+
+
+def format_type_message(ptype: str, proxies: List[ProxyResult], max_show: int = 35,
+                        label: str = "") -> str:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    n = len(proxies)
+    lines = [f"🔥 <b>{TITLES.get(ptype, ptype.upper())}</b> 🔥", "",
+             f"📊 Number: <b>{n}</b> proxies", "✅ All tested and verified",
+             "🏓 Sorted by ping", "", f"🕒 {now} UTC"]
+    if label:
+        lines.append(label)
+    if n == 0:
+        lines.append("\nNo live proxies this run.")
+        return "\n".join(lines)
+    lines.append("")
+    for p in proxies[:max_show]:
+        elite = "🛡" if p.anonymity == "elite" else ""
+        lines.append(f"<code>{html.escape(p.proxy)}</code> {p.latency_ms:.0f}ms {flag(p.country)}{elite}")
+    if n > max_show:
+        lines.append(f"\n… +{n - max_show} more in the attached file")
+    return "\n".join(lines)
+
+
+def build_txt(ptype: str, proxies: List[ProxyResult]) -> bytes:
+    head = (f"# {ptype.upper()} — sorted by ping (fastest first)\n"
+            f"# {datetime.now(timezone.utc).isoformat()}\n# Count: {len(proxies)}\n\n")
+    return (head + "\n".join(p.proxy for p in proxies) + "\n").encode()
+
+
+# ============================================================================
+# FILE OUTPUT (CLI)
+# ============================================================================
+def write_outputs(results: Dict[str, List[ProxyResult]]) -> None:
+    buckets: Dict[str, List[str]] = {}
+
+    def add(name: str, line: str):
+        buckets.setdefault(name, []).append(line)
+
+    flat: List[ProxyResult] = []
+    for ptype, lst in results.items():
+        for r in lst:
+            flat.append(r)
+            cc = (r.country or "xx").lower()
+            add(f"all_{ptype}.txt", r.line())
+            add("all_all.txt", r.line(True))
+            add(f"{cc}_{ptype}.txt", r.line())
+            add(f"{cc}_all.txt", r.line(True))
+            if r.anonymity == "elite":
+                add(f"elite_{ptype}.txt", r.line())
+                add("elite_all.txt", r.line(True))
+    for old in OUT_DIR.glob("*.txt"):
+        old.unlink()
+    for name, lines in buckets.items():
+        (OUT_DIR / name).write_text("\n".join(sorted(set(lines))) + "\n", encoding="utf-8")
+
+    best = sorted(flat, key=lambda r: (-r.score, r.latency_ms))
+    (OUT_DIR / "metadata.json").write_text(
+        json.dumps([asdict(r) for r in best], indent=2, ensure_ascii=False), encoding="utf-8")
+    with (OUT_DIR / "ranked_best.txt").open("w", encoding="utf-8") as f:
+        f.write("# protocol://proxy\tscore\tlatency_ms\tcountry\tanonymity\thttps\n")
+        for r in best:
+            f.write(f"{r.line(True)}\t{r.score:.1f}\t{r.latency_ms:.0f}\t{r.country}\t{r.anonymity}\t{r.https}\n")
+
+
+def print_summary(results: Dict[str, List[ProxyResult]]) -> None:
+    print("\n" + "=" * 60)
+    for t, lst in results.items():
+        el = sum(1 for r in lst if r.anonymity == "elite")
+        print(f"  {t:<7} live: {len(lst):>5}   elite: {el:>5}")
+    print(f"  output: {OUT_DIR}")
+    print("=" * 60)
+
+
+# ============================================================================
+# TELEGRAM — plain HTTP helpers (used by --once, no PTB needed)
+# ============================================================================
+def tg_http(method: str, data: dict, files: Optional[dict] = None) -> None:
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}",
+                          data=data, files=files, timeout=60)
+        if r.status_code != 200:
+            logger.warning("telegram %s -> %s %s", method, r.status_code, r.text[:200])
+    except Exception as e:
+        logger.warning("telegram %s failed: %s", method, e)
+
+
+def post_results_http(chat_id: str, results: Dict[str, List[ProxyResult]], cfg: dict, label: str = "") -> None:
+    total = sum(len(v) for v in results.values())
+    tg_http("sendMessage", {"chat_id": chat_id, "parse_mode": "HTML",
+                            "text": f"✅ Finished — <b>{total}</b> live proxies"})
+    for ptype, lst in results.items():
+        tg_http("sendMessage", {"chat_id": chat_id, "parse_mode": "HTML",
+                                "text": format_type_message(ptype, lst, cfg["max_show"], label)})
+        if lst:
+            tg_http("sendDocument", {"chat_id": chat_id, "caption": f"{ptype.upper()} — sorted by ping ({len(lst)})"},
+                    {"document": (f"{ptype}_sorted_by_ping.txt", build_txt(ptype, lst))})
+
+
+# ============================================================================
+# TELEGRAM BOT
+# ============================================================================
+def load_settings() -> Dict[str, dict]:
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_settings() -> None:
+    try:
+        SETTINGS_FILE.write_text(json.dumps(SETTINGS, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        logger.warning("cannot save settings: %s", e)
+
+
+SETTINGS: Dict[str, dict] = load_settings()
+
+
+def get_cfg(chat_id) -> dict:
+    cfg = SETTINGS.setdefault(str(chat_id), {})
+    for k, v in DEFAULTS.items():
+        cfg.setdefault(k, list(v) if isinstance(v, list) else v)
+    return cfg
+
+
+def set_cfg(chat_id, **kw) -> None:
+    get_cfg(chat_id).update(kw)
+    save_settings()
+
+
+_running: Set[str] = set()
+_last_manual: Dict[str, float] = {}
+_global_sem: Optional[asyncio.Semaphore] = None  # one heavy scrape at a time (protects small hosts)
+
+
+async def reply(update, text: str, html_mode: bool = True):
+    return await update.effective_message.reply_text(text, parse_mode="HTML" if html_mode else None)
+
+
+async def is_admin(update, context) -> bool:
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    if chat.type in (ChatType.PRIVATE, ChatType.CHANNEL):
+        return True
+    if msg is not None and msg.sender_chat is not None and msg.sender_chat.id == chat.id:
+        return True  # anonymous group admin
+    if user is None:
+        return False
+    if str(user.id) in ADMIN_IDS:
+        return True
+    try:
+        m = await context.bot.get_chat_member(chat.id, user.id)
+        return m.status in ("administrator", "creator")
+    except Exception:
+        return False
+
+
+async def need_admin(update, context) -> bool:
+    if await is_admin(update, context):
+        return True
+    await reply(update, "Only admins can do that in groups.")
+    return False
+
+
+async def gate(update, context):
+    """Block chats that are not in ALLOWED_CHATS (if configured)."""
+    chat = update.effective_chat
+    if ALLOWED_CHATS and chat is not None and str(chat.id) not in ALLOWED_CHATS:
+        raise ApplicationHandlerStop
+    # If ADMIN_IDS is configured, keep private use restricted to those users.
+    if not ALLOWED_CHATS and ADMIN_IDS and chat is not None and chat.type == ChatType.PRIVATE:
+        user = update.effective_user
+        if user is None or str(user.id) not in ADMIN_IDS:
+            raise ApplicationHandlerStop
+
+
+async def send_results(bot, chat_id: int, results: Dict[str, List[ProxyResult]], cfg: dict, label: str = ""):
+    total = sum(len(v) for v in results.values())
+    await bot.send_message(chat_id, f"✅ Finished — <b>{total}</b> live proxies", parse_mode="HTML")
+    for ptype, lst in results.items():
+        await bot.send_message(chat_id, format_type_message(ptype, lst, cfg["max_show"], label),
+                               parse_mode="HTML")
+        if lst:
+            await bot.send_document(chat_id, document=io.BytesIO(build_txt(ptype, lst)),
+                                    filename=f"{ptype}_sorted_by_ping.txt",
+                                    caption=f"{ptype.upper()} — sorted by ping ({len(lst)})")
+
+
+async def scrape_and_send(app, chat_id: int):
+    global _global_sem
+    if _global_sem is None:
+        _global_sem = asyncio.Semaphore(1)
+    key = str(chat_id)
+    if key in _running:
+        await app.bot.send_message(chat_id, "⏳ Already scraping for this chat…")
+        return
+    _running.add(key)
+    cfg = get_cfg(chat_id)
+    try:
+        queued = _global_sem.locked()
+        await app.bot.send_message(
+            chat_id,
+            f"🚀 {'Queued — another job is running. ' if queued else ''}Scraping <b>{', '.join(cfg['types'])}</b>\n"
+            f"Country: <code>{cfg['country']}</code> | Elite: <code>{cfg['elite_only']}</code>\n"
+            "Usually takes 2–6 minutes.", parse_mode="HTML")
+        async with _global_sem:
+            loop = asyncio.get_running_loop()
+            results = await loop.run_in_executor(None, lambda: run_scrape(
+                cfg["types"], parse_countries(cfg["country"]), cfg["elite_only"],
+                cfg["workers"], cfg["max_check"]))
+        cfg["last_results"] = {t: len(v) for t, v in results.items()}
+        cfg["last_run"] = datetime.now(timezone.utc).isoformat()
+        save_settings()
+        await send_results(app.bot, chat_id, results, cfg)
+    except Exception as e:
+        logger.exception("scrape error chat %s", chat_id)
+        await app.bot.send_message(chat_id, f"❌ Error: {e}")
+    finally:
+        _running.discard(key)
+
+
+HELP = (
+    "🔥 <b>Proxy Hub</b>\n\n"
+    "/scrape — scrape &amp; send now\n"
+    "/status — settings + last results\n"
+    "/setinterval 60 — auto every N minutes (min 10)\n"
+    "/stop — disable auto\n"
+    "/types http,socks4,socks5\n"
+    "/country all  or  US,TR,DE\n"
+    "/elite on|off\n"
+    "/workers 200  ·  /limit 8000\n"
+    "/check — send a .txt file with caption /check to re-test a list\n\n"
+    "Admins only for changes in groups."
+)
+
+
+async def cmd_start(update, context):
+    get_cfg(update.effective_chat.id)
+    save_settings()
+    await reply(update, HELP)
+
+
+async def cmd_status(update, context):
+    cfg = get_cfg(update.effective_chat.id)
+    lines = ["<b>Settings for this chat</b>",
+             f"Types: <code>{', '.join(cfg['types'])}</code>",
+             f"Country: <code>{cfg['country']}</code>",
+             f"Elite only: <code>{cfg['elite_only']}</code>",
+             f"Interval: <code>{cfg['interval_min']} min</code>" if cfg["interval_min"] else "Interval: <code>off</code>",
+             f"Workers: <code>{cfg['workers']}</code> · Limit: <code>{cfg['max_check']}</code>"]
+    if not HAS_SOCKS:
+        lines.append("⚠️ PySocks not installed — SOCKS disabled")
+    if cfg.get("last_run"):
+        lines.append(f"Last run: <code>{cfg['last_run'][:19]}</code>")
+    for t, n in (cfg.get("last_results") or {}).items():
+        lines.append(f"• {t}: <b>{n}</b>")
+    await reply(update, "\n".join(lines))
+
+
+async def cmd_scrape(update, context):
+    if not await need_admin(update, context):
+        return
+    cid = update.effective_chat.id
+    wait = MANUAL_COOLDOWN - (time.time() - _last_manual.get(str(cid), 0))
+    if wait > 0:
+        await reply(update, f"⏱ Please wait {int(wait)}s before another manual scrape.")
+        return
+    _last_manual[str(cid)] = time.time()
+    # run in background so the bot stays responsive
+    context.application.create_task(scrape_and_send(context.application, cid))
+
+
+def schedule_chat(app, chat_id: int, mins: int, first: int = 20):
+    jq = app.job_queue
+    if jq is None:
+        logger.warning('JobQueue missing: pip install "python-telegram-bot[job-queue]"')
+        return
+    for job in jq.get_jobs_by_name(f"auto_{chat_id}"):
+        job.schedule_removal()
+    jq.run_repeating(auto_job, interval=mins * 60, first=first, name=f"auto_{chat_id}", chat_id=chat_id)
+
+
+async def auto_job(context):
+    cid = context.job.chat_id
+    if cid and get_cfg(cid)["interval_min"] > 0:
+        await scrape_and_send(context.application, int(cid))
+
+
+async def cmd_setinterval(update, context):
+    if not await need_admin(update, context):
+        return
+    try:
+        mins = int(context.args[0])
+        assert mins >= 10
+    except (IndexError, ValueError, AssertionError):
+        await reply(update, "Usage: /setinterval 30  (minimum 10)")
+        return
+    cid = update.effective_chat.id
+    set_cfg(cid, interval_min=mins)
+    schedule_chat(context.application, cid, mins)
+    await reply(update, f"✅ Auto-scrape every <b>{mins}</b> minutes.")
+
+
+async def cmd_stop(update, context):
+    if not await need_admin(update, context):
+        return
+    cid = update.effective_chat.id
+    set_cfg(cid, interval_min=0)
+    if context.application.job_queue:
+        for job in context.application.job_queue.get_jobs_by_name(f"auto_{cid}"):
+            job.schedule_removal()
+    await reply(update, "⏹ Auto schedule stopped.")
+
+
+async def cmd_types(update, context):
+    if not await need_admin(update, context):
+        return
+    cfg = get_cfg(update.effective_chat.id)
+    if not context.args:
+        await reply(update, f"Current: <code>{', '.join(cfg['types'])}</code>\nUsage: /types http,socks5")
+        return
+    types = [t for t in re.split(r"[,\s]+", " ".join(context.args).lower()) if t in VALID_TYPES]
+    if not types:
+        await reply(update, "Valid values: http, socks4, socks5")
+        return
+    set_cfg(update.effective_chat.id, types=list(dict.fromkeys(types)))
+    await reply(update, f"✅ Types → <code>{', '.join(types)}</code>")
+
+
+async def cmd_country(update, context):
+    if not await need_admin(update, context):
+        return
+    cid = update.effective_chat.id
+    if not context.args:
+        await reply(update, f"Current: <code>{get_cfg(cid)['country']}</code>\nUsage: /country all  or  /country US,TR")
+        return
+    ccs = parse_countries(" ".join(context.args))
+    if ccs != ["ALL"] and not all(len(c) == 2 and c.isalpha() for c in ccs):
+        await reply(update, "Use 2-letter country codes, e.g. /country US,DE,TR")
+        return
+    val = "all" if ccs == ["ALL"] else ",".join(ccs)
+    set_cfg(cid, country=val)
+    await reply(update, f"✅ Country filter → <code>{val}</code>")
+
+
+async def cmd_elite(update, context):
+    if not await need_admin(update, context):
+        return
+    cid = update.effective_chat.id
+    if not context.args:
+        await reply(update, f"Elite only: <code>{get_cfg(cid)['elite_only']}</code>\nUsage: /elite on|off")
+        return
+    val = context.args[0].lower() in ("on", "1", "true", "yes")
+    set_cfg(cid, elite_only=val)
+    await reply(update, f"✅ Elite only → <code>{val}</code>")
+
+
+async def _num_cmd(update, context, key: str, lo: int, hi: int):
+    if not await need_admin(update, context):
+        return
+    try:
+        v = max(lo, min(int(context.args[0]), hi))
+    except (IndexError, ValueError):
+        await reply(update, f"Usage: /{'workers' if key == 'workers' else 'limit'} <{lo}-{hi}>")
+        return
+    set_cfg(update.effective_chat.id, **{key: v})
+    await reply(update, f"✅ {key} → {v}")
+
+
+async def cmd_workers(update, context):
+    await _num_cmd(update, context, "workers", 30, 400)
+
+
+async def cmd_limit(update, context):
+    await _num_cmd(update, context, "max_check", 500, 30000)
+
+
+async def cmd_check(update, context):
+    if not await need_admin(update, context):
+        return
+    msg = update.effective_message
+    doc = msg.document or (msg.reply_to_message.document if msg.reply_to_message else None)
+    if doc is None:
+        await reply(update, "Send a .txt proxy list with caption /check (or reply to one with /check).")
+        return
+    if doc.file_size and doc.file_size > 5_000_000:
+        await reply(update, "File too big (5 MB max).")
+        return
+    cid = update.effective_chat.id
+    cfg = get_cfg(cid)
+
+    async def job():
+        global _global_sem
+        if _global_sem is None:
+            _global_sem = asyncio.Semaphore(1)
+        try:
+            data = bytes(await (await doc.get_file()).download_as_bytearray())
+            items: Dict[str, str] = {}
+            for hint, p in iter_proxies(data.decode("utf-8", "ignore")):
+                items.setdefault(p, hint)
+            await context.bot.send_message(cid, f"🔎 Checking <b>{len(items)}</b> proxies…", parse_mode="HTML")
+            async with _global_sem:
+                res = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: check_list(items, cfg["workers"], cfg["elite_only"]))
+            await send_results(context.bot, cid, res or {"http": []}, cfg, "📁 checked from your file")
+        except Exception as e:
+            logger.exception("check error")
+            await context.bot.send_message(cid, f"❌ Error: {e}")
+
+    context.application.create_task(job())
+
+
+async def post_init(app):
+    if app.job_queue is None:
+        return
+    for chat_id, cfg in SETTINGS.items():
+        mins = cfg.get("interval_min", 0)
+        if mins >= 10:
+            try:
+                schedule_chat(app, int(chat_id), mins, first=30)
+                logger.info("restored auto job chat %s every %d min", chat_id, mins)
+            except ValueError:
+                pass
+
+
+def start_health_server() -> None:
+    port = os.getenv("PORT")
+    if not port:
+        return
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        do_HEAD = do_GET
+
+        def log_message(self, *a):
+            pass
+
+    threading.Thread(target=HTTPServer(("0.0.0.0", int(port)), H).serve_forever, daemon=True).start()
+    logger.info("health server on :%s", port)
+
+
+def start_keepalive() -> None:
+    """Ping our own public URL so Render Free does not spin the bot down."""
+    base = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL") or "").rstrip("/")
+    if not base:
+        return
+
+    def loop():
+        time.sleep(45)
+        while True:
+            try:
+                requests.get(base + "/", timeout=20)
+            except Exception:
+                pass
+            time.sleep(10 * 60)
+
+    threading.Thread(target=loop, daemon=True).start()
+    logger.info("keepalive -> %s", base)
+
+
+def run_bot() -> None:
+    if not HAS_TG:
+        sys.exit('pip install "python-telegram-bot[job-queue]"')
+    if not TOKEN:
+        sys.exit("Set BOT_TOKEN environment variable (token from @BotFather).")
+    start_health_server()
+    start_keepalive()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    src = filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST  # channels too
+    for name, fn in (("start", cmd_start), ("help", cmd_start), ("scrape", cmd_scrape),
+                     ("status", cmd_status), ("setinterval", cmd_setinterval), ("stop", cmd_stop),
+                     ("types", cmd_types), ("country", cmd_country), ("elite", cmd_elite),
+                     ("workers", cmd_workers), ("limit", cmd_limit), ("check", cmd_check)):
+        app.add_handler(CommandHandler(name, fn, filters=src))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/check"), cmd_check))
+    logger.info("Bot starting…")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+# ============================================================================
+# CLI
+# ============================================================================
+def main() -> int:
+    ap = argparse.ArgumentParser(description="PROXY HUB", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__)
+    ap.add_argument("--bot", action="store_true", help="run the Telegram bot")
+    ap.add_argument("--once", action="store_true", help="scrape once and post to CHAT_IDS / --chat-id")
+    ap.add_argument("--chat-id", default=os.getenv("CHAT_IDS", ""), help="comma separated (for --once)")
+    ap.add_argument("-C", "--country", default="all")
+    ap.add_argument("-t", "--types", default="http,socks4,socks5")
+    ap.add_argument("-w", "--workers", type=int, default=250)
+    ap.add_argument("-c", "--continuous", action="store_true")
+    ap.add_argument("-i", "--interval", type=int, default=15, help="minutes (continuous)")
+    ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--elite-only", action="store_true")
+    ap.add_argument("--max-check", type=int, default=0, help="0 = unlimited")
+    ap.add_argument("--refresh-cidrs", action="store_true")
+    ap.add_argument("--check-file", default=None)
+    args = ap.parse_args()
+
+    if args.bot:
+        run_bot()
+        return 0
+
+    types = [t for t in re.split(r"[,\s]+", args.types.lower()) if t in VALID_TYPES]
+    countries = parse_countries(args.country)
+    if not types:
+        print("[!] no valid types")
+        return 1
+
+    if args.check_file:
+        p = Path(args.check_file)
+        if not p.exists():
+            print(f"[!] not found: {p}")
+            return 1
+        items: Dict[str, str] = {}
+        for hint, px in iter_proxies(p.read_text(encoding="utf-8", errors="ignore")):
+            items.setdefault(px, hint)
+        print(f"[*] {len(items)} candidates")
+        res = check_list(items, args.workers, args.elite_only, max_items=10**9)
+        write_outputs(res)
+        print_summary(res)
+        return 0
+
+    if args.once:
+        if not TOKEN or not args.chat_id:
+            print("[!] --once needs BOT_TOKEN and CHAT_IDS / --chat-id")
+            return 1
+        cfg = dict(DEFAULTS)
+        res = run_scrape(types, countries, args.elite_only, args.workers, args.max_check or cfg["max_check"])
+        for cid in [c.strip() for c in args.chat_id.split(",") if c.strip()]:
+            post_results_http(cid, res, cfg)
+        print_summary(res)
+        return 0
+
+    def one_pass():
+        res = run_scrape(types, countries, args.elite_only, args.workers, args.max_check,
+                         not args.no_verify, args.refresh_cidrs)
+        write_outputs(res)
+        print_summary(res)
+
+    if args.continuous:
+        try:
+            while True:
+                one_pass()
+                print(f"[sleep] next pass in {args.interval} min (Ctrl+C to stop)")
+                time.sleep(args.interval * 60)
+        except KeyboardInterrupt:
+            print("\n[stopped]")
+    else:
+        one_pass()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
