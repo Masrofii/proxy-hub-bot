@@ -1194,6 +1194,14 @@ def run_bot() -> None:
     start_health_server()
     start_keepalive()
     logger.info("auto workers: %d (max %d, fast=%s)", auto_workers(), MAX_WORKERS, FAST_MODE)
+    # On rolling deploys Render starts the new container before stopping the old one.
+    # If both poll getUpdates at the same time Telegram kills one with a Conflict and
+    # that instance goes deaf for good. Health is already up, so Render retires the old
+    # instance during this pause and we start polling alone.
+    delay = int(os.getenv("START_DELAY", "0"))
+    if delay > 0:
+        logger.info("startup delay %ds (waiting for the old instance to go away)", delay)
+        time.sleep(delay)
     updates_req = HTTPXRequest(connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
     send_req = HTTPXRequest(connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
     app = (Application.builder()

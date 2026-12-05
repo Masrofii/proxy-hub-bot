@@ -32,8 +32,11 @@ Environment variables:
 | `BOT_TOKEN` | Telegram bot token from @BotFather |
 | `ADMIN_IDS` | Comma-separated Telegram user IDs allowed to use the bot in private |
 | `DATA_DIR` | `/data` (ephemeral on Render) |
-| `DEFAULT_WORKERS` | `60` (safe for 512 MB) |
+| `DEFAULT_WORKERS` | `auto` (tunes to container CPU/RAM) |
 | `DEFAULT_MAX_CHECK` | `3000` |
+| `MAX_WORKERS` | Hard ceiling for `/workers` (default `400`) |
+| `FAST_MODE` | `1` skips the second HTTPS check (about 2× faster) |
+| `START_DELAY` | Seconds to wait before polling so rolling deploys don't collide |
 
 ## Local run
 
