@@ -1,12 +1,14 @@
 # Proxy Hub Bot
 
 Telegram bot + proxy scraper / verifier in a single Python file. It fetches
-proxies from 110+ public sources, TCP-prechecks them, verifies them through real
-requests, geolocates the exits, and posts the live results to Telegram. Every
-source gets an equal share of the candidate pool, so one huge stale list cannot
-crowd out the fresher ones. Each
-protocol message lists the **5 fastest** proxies; the attached `.txt` has the
-full sorted list.
+proxies from 220+ public sources for HTTP, SOCKS4, and SOCKS5, TCP-prechecks
+them, verifies them through real requests, geolocates the exits, and posts the
+live results to Telegram. Sources include plain lists, JSON APIs, and
+scheme-qualified multi-protocol feeds; each feed is fetched once and every
+proxy is routed to the protocol it actually supports. Every source gets an
+equal share of the candidate pool, so one huge stale list cannot crowd out the
+fresher ones. Each protocol message lists the **5 fastest** proxies; the
+attached `.txt` has the full sorted list.
 
 ## Bot commands
 
@@ -32,8 +34,10 @@ template's `.local` packages importable, writes `bot.log` + `heartbeat.txt`, and
 then runs `proxy_hub.py --bot`.
 
 Upload `proxy_hub.py`, `requirements.txt`, and `app.py` through **Files**, set the
-startup command to export `BOT_TOKEN`, `ADMIN_IDS`, `MAX_WORKERS=400`,
-`FAST_MODE=1`, and `TOP_SHOW=5`, then start the server. `/host` reports the
+startup command to export `BOT_TOKEN`, `ADMIN_IDS`, `MAX_WORKERS=460`,
+`FAST_MODE=1`, and `TOP_SHOW=5`, then start the server. All three protocols are
+fetched and verified together in one shared worker pool, so the thread budget is
+used for the whole run instead of one protocol at a time. `/host` reports the
 container's limits and live CPU / RAM / disk usage.
 
 ## Render deployment (legacy)
@@ -51,7 +55,7 @@ Environment variables:
 | `DATA_DIR` | `/data` (ephemeral on Render) |
 | `DEFAULT_WORKERS` | `auto` (tunes to container CPU / RAM / thread limit) |
 | `DEFAULT_MAX_CHECK` | `3000` |
-| `MAX_WORKERS` | Hard ceiling for `/workers` (default `400`) |
+| `MAX_WORKERS` | Hard ceiling for `/workers` (default `460`) |
 | `FAST_MODE` | `1` skips the second HTTPS check (about 2× faster) |
 | `TOP_SHOW` | Fastest proxies listed in the chat message (default `5`) |
 | `HOST_DISK_MB` | Plan disk in MB, used by `/host` (e.g. `3072`) |

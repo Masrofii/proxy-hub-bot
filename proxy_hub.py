@@ -101,7 +101,7 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
 ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
-MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "400")))
+MAX_WORKERS = max(30, int(os.getenv("MAX_WORKERS", "460")))
 MAX_CHECK_CAP = max(500, int(os.getenv("MAX_CHECK_CAP", "30000")))
 TOP_SHOW = max(1, int(os.getenv("TOP_SHOW", "5")))  # fastest N shown in chat; full list in file
 _dw = os.getenv("DEFAULT_WORKERS", "0").strip().lower()
@@ -111,7 +111,7 @@ AUTO_CHAT_ID = os.getenv("AUTO_CHAT_ID", "").strip()
 AUTO_INTERVAL_MIN = int(os.getenv("AUTO_INTERVAL_MIN", "0") or 0)
 
 DEFAULTS = {
-    "types": ["http", "socks5"],
+    "types": ["http", "socks4", "socks5"],
     "country": "all",          # "all" or "US,TR,DE"
     "elite_only": False,
     "interval_min": 0,         # 0 = no auto schedule
@@ -120,6 +120,7 @@ DEFAULTS = {
     "max_check": min(int(os.getenv("DEFAULT_MAX_CHECK", "3000")), MAX_CHECK_CAP),
 }
 VALID_TYPES = ("http", "socks4", "socks5")
+MIXED_SOURCES: Set[str] = set()   # scheme-qualified / multi-protocol feeds
 MANUAL_COOLDOWN = 120          # seconds between manual /scrape per chat
 START_TS = time.time()         # process start, for /host uptime
 PLAN_DISK_MB = int(os.getenv("HOST_DISK_MB", "0") or 0)  # plan disk, 0 = host view
@@ -207,6 +208,78 @@ def iter_proxies(text: str) -> Iterable[Tuple[str, str]]:
 
 def parse_proxies(text: str) -> Set[str]:
     return {p for _, p in iter_proxies(text)}
+
+
+# Generic JSON records: different APIs use different field names.
+_IP_KEYS = ("ip", "host", "addr", "ip_address", "ipAddress", "address", "server")
+_PORT_KEYS = ("port", "Port")
+_PROTO_KEYS = ("protocol", "protocols", "protos", "proxy_type")
+
+
+def norm_proto(value) -> Set[str]:
+    """Normalise a protocol field (string or list) to our three buckets."""
+    values = value if isinstance(value, (list, tuple, set)) else [value]
+    out: Set[str] = set()
+    for v in values:
+        s = str(v or "").strip().lower()
+        if not s:
+            continue
+        if "socks5" in s:
+            out.add("socks5")
+        elif "socks4" in s:
+            out.add("socks4")
+        elif "http" in s:
+            out.add("http")
+    return out
+
+
+def json_typed(obj, out: Dict[str, Set[str]]) -> None:
+    """Walk any JSON tree and collect typed ip:port records."""
+    if isinstance(obj, dict):
+        ip = next((str(obj[k]).strip() for k in _IP_KEYS
+                   if isinstance(obj.get(k), str) and _valid_host(str(obj[k]).strip())), "")
+        port = 0
+        for k in _PORT_KEYS:
+            v = obj.get(k)
+            if isinstance(v, (int, str)) and str(v).isdigit() and 1 <= int(v) <= 65535:
+                port = int(v)
+                break
+        if ip and port:
+            proxy = f"{ip}:{port}"
+            protos: Set[str] = set()
+            for k in _PROTO_KEYS:
+                if k in obj:
+                    protos |= norm_proto(obj[k])
+            for pt in (protos or {""}):
+                out.setdefault(pt, set()).add(proxy)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                json_typed(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            json_typed(v, out)
+
+
+def fetch_typed(session: requests.Session, url: str) -> Dict[str, Set[str]]:
+    """Fetch one source and return proxies grouped by protocol ('' = unknown)."""
+    typed: Dict[str, Set[str]] = {}
+    try:
+        r = session.get(url, timeout=12, headers={"User-Agent": UA})
+        if r.status_code != 200:
+            return typed
+        body = r.text
+        if "json" in (r.headers.get("content-type") or "").lower() or body.lstrip()[:1] in "[{":
+            try:
+                json_typed(r.json(), typed)
+                if typed:
+                    return typed
+            except Exception:
+                pass
+        for hint, p in iter_proxies(body):
+            typed.setdefault(hint, set()).add(p)
+    except Exception:
+        pass
+    return typed
 
 
 # ============================================================================
@@ -338,6 +411,111 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
         return ["https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies"
                 f"&protocol={proto}&proxy_format=ipport&format=text"]
 
+    # Multi-protocol feeds. Scheme-qualified lines are routed to the right
+    # protocol; each URL is fetched once per scrape and shared by all buckets.
+    mixed = [
+        "https://proxy-scraper.de/all.txt",
+        "https://proxy-scraper.de/stable.txt",
+        "https://maximilianfeix/free-proxy-list/main/stable.txt",
+        "https://maximilianfeix/free-proxy-list/main/elite.txt",
+        "https://fineproxy.org/data/free-proxies/all.json",
+        "https://proxylister.com/api/v1/proxies?limit=500",
+        "https://roundproxies.com/api/get-free-proxies/",
+        "https://litport.net/api/free-proxy",
+        "https://papi.proxiware.com/proxies",
+    ] + [f"https://freeproxydb.com/api/proxy/search?country=&protocol=http,socks4,socks5"
+         f"&anonymity=&speed=0,60&https=1&page_index={pg}&page_size=100" for pg in (1, 2, 3, 4)]
+    MIXED_SOURCES.clear()
+    MIXED_SOURCES.update(mixed)
+
+    # Curated fast sources from the 358-source catalog (probed 2026-12-06):
+    # checked/protocol-tagged lists only; huge untagged dumps are skipped.
+    catalog_http = [
+        gh + p for p in (
+            "trio666/proxy-checker/main/http.txt",
+            "noctiro/getproxy/master/file/http_with_protocol.txt",
+            "Riyoway/Proxies/master/http.txt",
+            "dpangestuw/Free-PROXY/main/http_proxies.txt",
+            "litportnet/free-proxy-list/main/proxies/http.txt",
+            "elliottophellia/proxylist/master/results/http/global/http_checked.txt",
+            "Argh94/Proxy-List/main/HTTP.txt",
+            "Ch4120N/Ch4120N-Proxy-List/master/proxies/http.txt",
+            "IPParrot/proxy_ips/main/proxies/http.txt",
+            "proxy-free/free-proxy-list/main/http.txt",
+            "xyzs996/free-proxy-health-list/main/http.txt",
+            "Tianndev/free-proxy/main/proxy/http.txt",
+            "TuanMinPay/live-proxy/master/http.txt",
+            "nguyenduytan/NDT-Proxy-Scraper/main/http.txt",
+            "mauricegift/free-proxies/master/files/http.json",
+            "proxygenerator1/ProxyGenerator/main/ForAnonymity/elite/http.txt",
+            "NikolaiT/free-proxy-list/main/proxies/http_working.txt",
+            "stormsia/proxy-list/main/http.txt",
+            "komutan234/Proxy-List-Free/main/proxies/http.txt",
+            "b4mbo-o/Check-Free-Proxy/main/alive_http.txt",
+            "SevenworksDev/proxy-list/main/proxies/https.txt",
+        )
+    ] + ["https://proxyspace.pro/http.txt",
+         "https://proxyspace.pro/https.txt"]
+    catalog_socks4 = [
+        gh + p for p in (
+            "trio666/proxy-checker/main/socks4.txt",
+            "noctiro/getproxy/master/file/socks4_with_protocol.txt",
+            "Riyoway/Proxies/master/socks4.txt",
+            "dpangestuw/Free-PROXY/main/socks4_proxies.txt",
+            "litportnet/free-proxy-list/main/proxies/socks4.txt",
+            "elliottophellia/proxylist/master/results/socks4/global/socks4_checked.txt",
+            "Argh94/Proxy-List/main/SOCKS4.txt",
+            "Ch4120N/Ch4120N-Proxy-List/master/proxies/socks4.txt",
+            "IPParrot/proxy_ips/main/proxies/socks4.txt",
+            "proxy-free/free-proxy-list/main/socks4.txt",
+            "xyzs996/free-proxy-health-list/main/socks4.txt",
+            "Tianndev/free-proxy/main/proxy/socks4.txt",
+            "TuanMinPay/live-proxy/master/socks4.txt",
+            "nguyenduytan/NDT-Proxy-Scraper/main/socks4.txt",
+            "mauricegift/free-proxies/master/files/socks4.json",
+            "proxygenerator1/ProxyGenerator/main/ForAnonymity/elite/socks4.txt",
+            "NikolaiT/free-proxy-list/main/proxies/socks4_working.txt",
+            "komutan234/Proxy-List-Free/main/proxies/socks4.txt",
+            "b4mbo-o/Check-Free-Proxy/main/alive_socks4.txt",
+        )
+    ] + ["https://proxyspace.pro/socks4.txt"]
+    catalog_socks5 = [
+        gh + p for p in (
+            "trio666/proxy-checker/main/socks5.txt",
+            "noctiro/getproxy/master/file/socks5_with_protocol.txt",
+            "Riyoway/Proxies/master/socks5.txt",
+            "dpangestuw/Free-PROXY/main/socks5_proxies.txt",
+            "litportnet/free-proxy-list/main/proxies/socks5.txt",
+            "elliottophellia/proxylist/master/results/socks5/global/socks5_checked.txt",
+            "Argh94/Proxy-List/main/SOCKS5.txt",
+            "Ch4120N/Ch4120N-Proxy-List/master/proxies/socks5.txt",
+            "IPParrot/proxy_ips/main/proxies/socks5.txt",
+            "proxy-free/free-proxy-list/main/socks5.txt",
+            "xyzs996/free-proxy-health-list/main/socks5.txt",
+            "Tianndev/free-proxy/main/proxy/socks5.txt",
+            "TuanMinPay/live-proxy/master/socks5.txt",
+            "nguyenduytan/NDT-Proxy-Scraper/main/socks5.txt",
+            "mauricegift/free-proxies/master/files/socks5.json",
+            "proxygenerator1/ProxyGenerator/main/ForAnonymity/elite/socks5.txt",
+            "NikolaiT/free-proxy-list/main/proxies/socks5_working.txt",
+            "stormsia/proxy-list/main/socks5.txt",
+            "komutan234/Proxy-List-Free/main/proxies/socks5.txt",
+            "b4mbo-o/Check-Free-Proxy/main/alive_socks5.txt",
+        )
+    ] + ["https://proxyspace.pro/socks5.txt"]
+    catalog_mixed = [
+        gh + p for p in (
+            "CB-X2-Jun/proxy-lists/main/proxy.txt",
+            "Pxys-io/DailyProxyList/master/working_proxies.txt",
+            "Bes-js/public-proxy-list/main/proxies.txt",
+            "rianilham28/proxian/main/out/proxies.txt",
+            "BlacKSnowDot0/Proxy-Pulse/main/all.txt",
+            "Thordata/awesome-free-proxy-list/main/docs/data/links/all.txt",
+            "morawskidotmy/youtube-proxies/main/youtube-proxies.txt",
+        )
+    ]
+    MIXED_SOURCES.update(catalog_mixed)
+
     http = (
         proxyscrape("http") + geonode("http", 3) + pld("http") + proxyscrape_v4("http")
         + [gh + p for p in (
@@ -387,7 +565,19 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
            "https://www.proxy-list.download/api/v1/get?type=http&anon=elite",
            "https://api.openproxylist.xyz/http.txt"]
         + ["https://free-proxy-list.net/", "https://www.sslproxies.org/",
-           "https://www.us-proxy.org/", "https://spys.me/proxy.txt"]
+           "https://www.us-proxy.org/", "https://spys.me/proxy.txt",
+           "https://proxy-scraper.de/http.txt",
+           "https://proxy-scraper.de/https.txt",
+           "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list@HEAD/http.txt",
+           "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list@HEAD/https.txt",
+           "https://hproxy.com/api/proxy-list?format=txt&protocol=http",
+           "https://freeproxyhub.com/api/v1/proxies?protocol=http&format=txt&download=1",
+           "https://api.proxora.io/api/tools/free-proxies?format=txt&per_page=500&protocol=http",
+           "https://raw.githubusercontent.com/MuhammadUsamaMX/Free-Proxy-Hunter/main/proxies/http.txt",
+           "https://raw.githubusercontent.com/MuhammadUsamaMX/Free-Proxy-Hunter/main/proxies/https.txt",
+           "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/protocols/http/data.txt",
+           "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/protocols/https/data.txt"]
+        + catalog_http + mixed + catalog_mixed
     )
     socks4 = (
         proxyscrape("socks4") + geonode("socks4", 2) + pld("socks4") + proxyscrape_v4("socks4")
@@ -418,7 +608,15 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "Zaeem20/FREE_PROXIES_LIST/master/socks4.txt",
         )]
         + ["https://api.proxyscrape.com/?request=displayproxies&proxytype=socks4&timeout=10000",
-           "https://api.openproxylist.xyz/socks4.txt"]
+           "https://api.openproxylist.xyz/socks4.txt",
+           "https://proxy-scraper.de/socks4.txt",
+           "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list@HEAD/socks4.txt",
+           "https://hproxy.com/api/proxy-list?format=txt&protocol=socks4",
+           "https://freeproxyhub.com/api/v1/proxies?protocol=socks4&format=txt&download=1",
+           "https://api.proxora.io/api/tools/free-proxies?format=txt&per_page=500&protocol=socks4",
+           "https://raw.githubusercontent.com/MuhammadUsamaMX/Free-Proxy-Hunter/main/proxies/socks4.txt",
+           "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/protocols/socks4/data.txt"]
+        + catalog_socks4 + mixed + catalog_mixed
     )
     socks5 = (
         proxyscrape("socks5") + geonode("socks5", 2) + pld("socks5") + proxyscrape_v4("socks5")
@@ -451,25 +649,17 @@ def build_sources(countries: List[str]) -> Dict[str, List[str]]:
             "Zaeem20/FREE_PROXIES_LIST/master/socks5.txt",
         )]
         + ["https://api.proxyscrape.com/?request=displayproxies&proxytype=socks5&timeout=10000",
-           "https://api.openproxylist.xyz/socks5.txt"]
+           "https://api.openproxylist.xyz/socks5.txt",
+           "https://proxy-scraper.de/socks5.txt",
+           "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list@HEAD/socks5.txt",
+           "https://hproxy.com/api/proxy-list?format=txt&protocol=socks5",
+           "https://freeproxyhub.com/api/v1/proxies?protocol=socks5&format=txt&download=1",
+           "https://api.proxora.io/api/tools/free-proxies?format=txt&per_page=500&protocol=socks5",
+           "https://raw.githubusercontent.com/MuhammadUsamaMX/Free-Proxy-Hunter/main/proxies/socks5.txt",
+           "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/protocols/socks5/data.txt"]
+        + catalog_socks5 + mixed + catalog_mixed
     )
     return {"http": http, "socks4": socks4, "socks5": socks5}
-
-
-def fetch_source(session: requests.Session, url: str) -> Set[str]:
-    try:
-        r = session.get(url, timeout=20, headers={"User-Agent": UA})
-        if r.status_code != 200:
-            return set()
-        if "geonode.com" in url:
-            try:
-                return {f"{i['ip']}:{i['port']}" for i in r.json().get("data", [])
-                        if i.get("ip") and i.get("port")}
-            except Exception:
-                pass
-        return parse_proxies(r.text)
-    except Exception:
-        return set()
 
 
 # ============================================================================
@@ -657,29 +847,49 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
     gate = build_gate(countries, force=refresh_cidrs)
     results: Dict[str, List[ProxyResult]] = {t: [] for t in types}
 
+    active: List[str] = []
     for ptype in types:
         if ptype in ("socks4", "socks5") and not HAS_SOCKS:
             logger.warning("PySocks missing — skipping %s (pip install pysocks)", ptype)
             continue
+        active.append(ptype)
+    if not active:
+        return results
 
-        urls = sources.get(ptype, [])
-        per_source: List[Set[str]] = []
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            futs = {ex.submit(fetch_source, session, u): u for u in urls}
-            for fut in as_completed(futs):
-                got = fut.result()
-                logger.debug("[%5d] %s", len(got), futs[fut])
-                if got:
-                    per_source.append(got)
-        collected = set().union(*per_source) if per_source else set()
+    # Fetch every unique source once. Multi-protocol feeds are fetched a single
+    # time and their scheme/JSON protocol tags are shared by all three buckets.
+    unique_urls = list(dict.fromkeys(u for t in active for u in sources.get(t, [])))
+    typed_by_url: Dict[str, Dict[str, Set[str]]] = {}
+    with ThreadPoolExecutor(max_workers=min(96, max(16, len(unique_urls)))) as ex:
+        futs = {ex.submit(fetch_typed, session, u): u for u in unique_urls}
+        for fut in as_completed(futs):
+            url = futs[fut]
+            typed = fut.result()
+            typed_by_url[url] = typed
+            logger.debug("[%5d] %s", sum(len(v) for v in typed.values()), url)
+
+    per_source: Dict[str, List[Set[str]]] = {t: [] for t in active}
+    for ptype in active:
+        for url in sources.get(ptype, []):
+            typed = typed_by_url.get(url) or {}
+            got = set(typed.get(ptype, ()))
+            if url not in MIXED_SOURCES:
+                got |= typed.get("", set())
+            if got:
+                per_source[ptype].append(got)
+
+    candidates: Dict[str, List[str]] = {}
+    for ptype in active:
+        sets = per_source[ptype]
+        collected = set().union(*sets) if sets else set()
         logger.info("[%s] raw unique: %d", ptype, len(collected))
 
         # Fair-share sampling: one huge stale list must not crowd out the
         # smaller fresh ones. Every source contributes an equal slice.
-        per_cap = max(40, max_check // max(1, len(urls))) if max_check > 0 else 0
+        per_cap = max(40, max_check // max(1, len(sources.get(ptype, [])))) if max_check > 0 else 0
         seen: Set[str] = set()
         picked: List[str] = []
-        for got in per_source:
+        for got in sets:
             items = list(got)
             random.shuffle(items)
             if per_cap:
@@ -692,7 +902,7 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
             rest = [p for p in collected if p not in seen]
             random.shuffle(rest)
             picked.extend(rest[:max_check - len(picked)])
-        logger.info("[%s] fair pool: %d from %d sources", ptype, len(picked), len(per_source))
+        logger.info("[%s] fair pool: %d from %d sources", ptype, len(picked), len(sets))
 
         cand = [p for p in picked if gate is None or gate(p.rsplit("@", 1)[-1].split(":")[0])]
         if gate:
@@ -700,18 +910,38 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
         random.shuffle(cand)
         if max_check > 0:
             cand = cand[:max_check]
+        candidates[ptype] = cand
 
-        if not do_verify:
-            results[ptype] = [ProxyResult(proxy=p, protocol=ptype) for p in cand]
-            continue
+    if not do_verify:
+        for ptype in active:
+            results[ptype] = [ProxyResult(proxy=p, protocol=ptype) for p in candidates[ptype]]
+        return results
 
-        cand = tcp_filter(cand, workers)
-        logger.info("[%s] tcp-alive: %d", ptype, len(cand))
+    # TCP-precheck all protocols in one pass, then verify everything in a single
+    # shared pool. The ports stay saturated the whole run and one protocol's
+    # slow tail no longer blocks the next protocol from starting.
+    unique = list(dict.fromkeys(p for t in active for p in candidates[t]))
+    alive = set(tcp_filter(unique, workers))
+    logger.info("tcp-alive: %d/%d unique endpoints", len(alive), len(unique))
 
-        live = _verify_pool([(ptype, p) for p in cand], workers, f"verify {ptype}",
-                            lambda it: verify_one(*it))
-        results[ptype] = finalize(live, countries, elite_only)
-        logger.info("[%s] live: %d", ptype, len(results[ptype]))
+    queue = [(t, p) for t in active for p in candidates[t] if p in alive]
+    logger.info("verify queue: %d", len(queue))
+    live = _verify_pool(queue, workers, "verify all", lambda it: verify_one(*it))
+    geolocate(live)
+
+    for ptype in active:
+        out = []
+        for r in live:
+            if r.protocol != ptype:
+                continue
+            if "ALL" not in countries and r.country and r.country not in countries:
+                continue
+            if elite_only and r.anonymity != "elite":
+                continue
+            out.append(r)
+        out.sort(key=lambda r: r.latency_ms)
+        results[ptype] = out
+        logger.info("[%s] live: %d", ptype, len(out))
     return results
 
 
@@ -913,7 +1143,7 @@ def auto_workers() -> int:
     # Never exceed the container's task limit (threads + processes).
     pids = pids_limit()
     if pids:
-        n = min(n, max(30, pids - 80))
+        n = min(n, max(30, pids - 48))
     return max(30, min(n, MAX_WORKERS))
 
 
@@ -981,7 +1211,7 @@ def pids_limit() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
-def thread_budget(reserve: int = 64) -> int:
+def thread_budget(reserve: int = 40) -> int:
     """How many extra threads a pool can create without hitting pids.max."""
     limit = pids_limit()
     if not limit:
