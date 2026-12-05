@@ -662,17 +662,39 @@ def run_scrape(types: List[str], countries: List[str], elite_only: bool = False,
             logger.warning("PySocks missing — skipping %s (pip install pysocks)", ptype)
             continue
 
-        collected: Set[str] = set()
         urls = sources.get(ptype, [])
+        per_source: List[Set[str]] = []
         with ThreadPoolExecutor(max_workers=16) as ex:
             futs = {ex.submit(fetch_source, session, u): u for u in urls}
             for fut in as_completed(futs):
                 got = fut.result()
                 logger.debug("[%5d] %s", len(got), futs[fut])
-                collected |= got
+                if got:
+                    per_source.append(got)
+        collected = set().union(*per_source) if per_source else set()
         logger.info("[%s] raw unique: %d", ptype, len(collected))
 
-        cand = [p for p in collected if gate is None or gate(p.rsplit("@", 1)[-1].split(":")[0])]
+        # Fair-share sampling: one huge stale list must not crowd out the
+        # smaller fresh ones. Every source contributes an equal slice.
+        per_cap = max(40, max_check // max(1, len(urls))) if max_check > 0 else 0
+        seen: Set[str] = set()
+        picked: List[str] = []
+        for got in per_source:
+            items = list(got)
+            random.shuffle(items)
+            if per_cap:
+                items = items[:per_cap]
+            for p in items:
+                if p not in seen:
+                    seen.add(p)
+                    picked.append(p)
+        if max_check > 0 and len(picked) < max_check:
+            rest = [p for p in collected if p not in seen]
+            random.shuffle(rest)
+            picked.extend(rest[:max_check - len(picked)])
+        logger.info("[%s] fair pool: %d from %d sources", ptype, len(picked), len(per_source))
+
+        cand = [p for p in picked if gate is None or gate(p.rsplit("@", 1)[-1].split(":")[0])]
         if gate:
             logger.info("[%s] country gate: %d", ptype, len(cand))
         random.shuffle(cand)

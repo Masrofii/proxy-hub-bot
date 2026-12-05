@@ -2,7 +2,9 @@
 
 Telegram bot + proxy scraper / verifier in a single Python file. It fetches
 proxies from 110+ public sources, TCP-prechecks them, verifies them through real
-requests, geolocates the exits, and posts the live results to Telegram. Each
+requests, geolocates the exits, and posts the live results to Telegram. Every
+source gets an equal share of the candidate pool, so one huge stale list cannot
+crowd out the fresher ones. Each
 protocol message lists the **5 fastest** proxies; the attached `.txt` has the
 full sorted list.
 
